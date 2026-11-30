@@ -1589,7 +1589,10 @@ impl Render for FileList {
         }
         // An open Quick Look panel previews whatever is selected now.
         if crate::quick_look::is_open() {
-            crate::quick_look::follow(self.selected_paths(crate::quick_look::LIMIT));
+            crate::quick_look::follow(
+                self.selected_paths(crate::quick_look::LIMIT),
+                cx.foreground_executor(),
+            );
         }
         let marquee = self
             .drag

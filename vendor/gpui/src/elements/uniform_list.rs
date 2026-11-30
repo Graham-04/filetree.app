@@ -447,11 +447,13 @@ impl Element for UniformList {
                         scroll_offset = *updated_scroll_offset
                     }
 
+                    // Rows are clipped to the outer bounds. Use the same bounds
+                    // here so a row appears as soon as it crosses the clip edge.
+                    let rows_top = padded_bounds.origin.y + scroll_offset.y + padding.top;
                     let first_visible_element_ix =
-                        (-(scroll_offset.y + padding.top) / item_height).floor() as usize;
-                    let last_visible_element_ix = ((-scroll_offset.y + padded_bounds.size.height)
-                        / item_height)
-                        .ceil() as usize;
+                        ((bounds.origin.y - rows_top) / item_height).floor() as usize;
+                    let last_visible_element_ix =
+                        ((bounds.bottom() - rows_top) / item_height).ceil() as usize;
 
                     let visible_range = first_visible_element_ix
                         ..cmp::min(last_visible_element_ix, self.item_count);
@@ -469,15 +471,15 @@ impl Element for UniformList {
                     let content_mask = ContentMask { bounds };
                     window.with_content_mask(Some(content_mask), |window| {
                         for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
-                            let item_origin = padded_bounds.origin
-                                + point(
-                                    if can_scroll_horizontally {
+                            let item_origin = point(
+                                padded_bounds.origin.x
+                                    + if can_scroll_horizontally {
                                         scroll_offset.x + padding.left
                                     } else {
                                         scroll_offset.x
                                     },
-                                    item_height * ix + scroll_offset.y + padding.top,
-                                );
+                                rows_top + item_height * ix,
+                            );
                             let available_width = if can_scroll_horizontally {
                                 padded_bounds.size.width + scroll_offset.x.abs()
                             } else {

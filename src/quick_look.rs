@@ -4,6 +4,9 @@
 //! paths most recently shown. While the panel is open, keys it does not use
 //! go back to the app's window, so arrow keys keep moving the selection and
 //! the preview follows it.
+//!
+//! Panel changes run on the main queue after GPUI releases its app borrow.
+//! Quick Look can run a nested AppKit event loop while loading a preview.
 
 use std::{
     cell::{Cell, RefCell},
@@ -13,6 +16,7 @@ use std::{
 };
 
 use cocoa::base::{BOOL, NO, YES, id, nil};
+use gpui::ForegroundExecutor;
 use objc::{
     class,
     declare::ClassDecl,
@@ -33,41 +37,52 @@ thread_local! {
 }
 
 /// Shows `paths` in Quick Look, or closes the panel if it is already open.
-pub(super) fn toggle(paths: Vec<PathBuf>) {
-    if is_open() {
-        // SAFETY: main thread; the shared panel exists while it is open.
-        unsafe {
-            let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
-            let _: () = msg_send![panel, orderOut: nil];
-        }
-        return;
-    }
-    if paths.is_empty() {
-        return;
-    }
-    install();
-    ITEMS.set(paths);
-    // SAFETY: main thread. `updateController` asks the key window, which now
-    // answers the controller methods installed above.
-    unsafe {
-        let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
-        let _: () = msg_send![panel, updateController];
-        let _: () = msg_send![panel, reloadData];
-        let _: () = msg_send![panel, makeKeyAndOrderFront: nil];
-    }
+pub(super) fn toggle(paths: Vec<PathBuf>, executor: &ForegroundExecutor) {
+    executor
+        .spawn(async move {
+            if is_open() {
+                // SAFETY: main thread; the shared panel exists while it is open.
+                unsafe {
+                    let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
+                    let _: () = msg_send![panel, orderOut: nil];
+                }
+                return;
+            }
+            if paths.is_empty() {
+                return;
+            }
+            install();
+            ITEMS.set(paths);
+            // SAFETY: main thread. `updateController` asks the key window, which now
+            // answers the controller methods installed above.
+            unsafe {
+                let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
+                let _: () = msg_send![panel, updateController];
+                let _: () = msg_send![panel, reloadData];
+                let _: () = msg_send![panel, makeKeyAndOrderFront: nil];
+            }
+        })
+        .detach();
 }
 
 /// While the panel is open, previews `paths` instead when they differ.
-pub(super) fn follow(paths: Vec<PathBuf>) {
-    if paths.is_empty() || !is_open() || ITEMS.with_borrow(|items| *items == paths) {
+pub(super) fn follow(paths: Vec<PathBuf>, executor: &ForegroundExecutor) {
+    if paths.is_empty() {
         return;
     }
-    ITEMS.set(paths);
-    // SAFETY: main thread; the shared panel exists while it is open.
-    unsafe {
-        let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
-        let _: () = msg_send![panel, reloadData];
-    }
+    executor
+        .spawn(async move {
+            if !is_open() || ITEMS.with_borrow(|items| *items == paths) {
+                return;
+            }
+            ITEMS.set(paths);
+            // SAFETY: main thread; the shared panel exists while it is open.
+            unsafe {
+                let panel: id = msg_send![class!(QLPreviewPanel), sharedPreviewPanel];
+                let _: () = msg_send![panel, reloadData];
+            }
+        })
+        .detach();
 }
 
 pub(super) fn is_open() -> bool {

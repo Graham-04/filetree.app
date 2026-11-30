@@ -35,8 +35,31 @@ pub(super) mod radius {
 
 pub(super) const CLOSE_BUTTON_SIZE: f32 = 20.;
 
-pub(super) fn close_icon() -> impl gpui::IntoElement {
-    crate::native_icons::symbol("xmark", 10.)
+/// Draws a centered X with equal horizontal and vertical spans at any zoom.
+pub(super) fn close_icon(size: f32) -> impl gpui::IntoElement {
+    use gpui::{LineCap, PathBuilder, PathStyle, StrokeOptions, canvas, point, prelude::*, rgb};
+
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let rem = window.rem_size();
+            let half = bounds.size.width.min(bounds.size.height) / 2. - dp(1.75).to_pixels(rem);
+            let center = bounds.center();
+            let stroke = StrokeOptions::default()
+                .with_line_width(dp(1.25).to_pixels(rem).into())
+                .with_line_cap(LineCap::Round);
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(stroke));
+            path.move_to(point(center.x - half, center.y - half));
+            path.line_to(point(center.x + half, center.y + half));
+            path.move_to(point(center.x - half, center.y + half));
+            path.line_to(point(center.x + half, center.y - half));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(0xcccccc));
+            }
+        },
+    )
+    .size(dp(size))
+    .flex_shrink_0()
 }
 
 pub(super) fn close_button(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
@@ -51,7 +74,7 @@ pub(super) fn close_button(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpu
         .rounded(dp(radius::SM))
         .hover(|button| button.bg(rgb(0x424242)))
         .cursor_pointer()
-        .child(close_icon())
+        .child(close_icon(10.))
 }
 
 /// The system alert sound, for an action that could not be done.

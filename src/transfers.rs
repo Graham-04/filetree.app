@@ -136,16 +136,16 @@ impl Item {
             Status::Preparing { copy: true } => "Preparing copy…".into(),
             Status::Preparing { copy: false } => "Preparing move…".into(),
             Status::Transferring { copy, total } => {
-                let action = if *copy { "Copying" } else { "Moving" };
                 let bytes = self.bytes.load(Ordering::Relaxed);
                 match total {
                     Some(total) if *total > 0 => format!(
-                        "{action} · {} / {}",
+                        "{} / {}",
                         format_size(bytes.min(*total)),
                         format_size(*total)
                     ),
-                    _ if bytes > 0 => format!("{action} · {}", format_size(bytes)),
-                    _ => format!("{action}…"),
+                    _ if bytes > 0 => format_size(bytes),
+                    _ if *copy => "Copying…".into(),
+                    _ => "Moving…".into(),
                 }
             }
             Status::Finalizing => "Finishing…".into(),
@@ -512,11 +512,13 @@ impl Transfers {
                                     .child("Transfers"),
                             )
                             .when(self.has_finished(), |header| {
+                                const DISMISS_PADDING: f32 = 6.;
                                 header.child(
                                     div()
                                         .id("dismiss-transfers")
                                         .flex_shrink_0()
-                                        .px(dp(6.))
+                                        .px(dp(DISMISS_PADDING))
+                                        .mr(dp(-DISMISS_PADDING))
                                         .py(dp(3.))
                                         .rounded(dp(radius::XS))
                                         .text_size(dp(text_size::DETAIL))

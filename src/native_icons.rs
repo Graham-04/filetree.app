@@ -586,8 +586,7 @@ fn rasterize(source: &Source, pixels: u32, points: f32) -> anyhow::Result<Arc<Re
             Source::Symbol { name, on_accent } => {
                 let tint = match *name {
                     _ if *on_accent => Some(1_f64),
-                    "xmark"
-                    | "square.leftthird.inset.filled"
+                    "square.leftthird.inset.filled"
                     | "chevron.up"
                     | "chevron.down"
                     | "chevron.left"

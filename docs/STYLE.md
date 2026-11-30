@@ -67,6 +67,7 @@ Use the native renderer in `native_icons`:
 
 - Files and folders: `native_icons::file_icon(FileIcon, size)`, backed by `NSWorkspace.iconForFile:`. `FileIcon::classify` runs off the UI thread, reusing the `symlink_metadata` the caller already read, and keys the icon by what decides its look: regular files by lowercase extension (and the executable bit when there is none), plain folders as one kind. Symlinks, folders with an extension (packages such as `.app`), folders directly under `/`, `/Users`, `/Volumes`, or home, and folders containing a custom `Icon\r` file keep their own icon. Each kind is drawn once, from the first file seen, and shared by every row and tab. Files given a custom icon in Get Info show their type icon. File-list rows and ⌘K completions both use classified icons; a ⌘K row for the typed folder itself draws that folder's own icon. `FileIcon` holds its path as `Arc<Path>` so rows clone it cheaply on every redraw.
 - Interface controls: `native_icons::symbol(name, size)`, backed by SF Symbols.
+- Close and cancel controls: `ui::close_icon(size)` draws a square X centered in a square button.
 - Compact inactive tabs: an 8-point blue dot drawn with GPUI, using `.rounded_full()`.
 
 | Element | Graphic size | Click area where applicable |
@@ -74,7 +75,9 @@ Use the native renderer in `native_icons`:
 | File or folder row | 16 | — |
 | Sidebar navigation symbol | 16 | Rows are currently inactive |
 | Sidebar toggle (`square.split.2x1`, square-style frame) | 20 | 32 × 32 |
-| Tab close symbol | 10 | 24 × 24 |
+| Tab close and transfer cancel | 10 | 20 × 20 |
+| Pane close | 10 | 24 × 24 |
+| Settings close | 12 | 28 × 28 |
 
 These values scale through `dp`. Keep the click area larger than its graphic.
 

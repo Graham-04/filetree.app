@@ -130,7 +130,7 @@ fn close_button() -> impl IntoElement {
             cx.stop_propagation();
             window.dispatch_action(Box::new(crate::ToggleSettings), cx);
         })
-        .child(crate::native_icons::symbol("xmark", 12.))
+        .child(ui::close_icon(12.))
 }
 
 /// A small heading over a rounded group of rows.

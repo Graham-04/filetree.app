@@ -14,6 +14,7 @@ use gpui::{
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 
+mod breadcrumb;
 mod context_menu;
 mod drag_out;
 mod file_list;
@@ -1590,9 +1591,10 @@ impl FileBrowser {
         use file_list::Request;
         match request {
             Request::Open(paths) => self.open_paths(paths, window, cx),
-            Request::QuickLook(paths) => {
-                quick_look::toggle(paths.iter().take(quick_look::LIMIT).cloned().collect())
-            }
+            Request::QuickLook(paths) => quick_look::toggle(
+                paths.iter().take(quick_look::LIMIT).cloned().collect(),
+                cx.foreground_executor(),
+            ),
             Request::Trash(paths) => self.trash(paths.clone(), cx),
             Request::CopyPath(paths) => self.copy_paths(paths, cx),
             Request::NewFolder => self.new_folder(list.clone(), window, cx),
@@ -1680,9 +1682,10 @@ impl FileBrowser {
                 self.recent.retain(|(path, _)| !menu.paths.contains(path));
                 self.save_session();
             }
-            FileAction::QuickLook => {
-                quick_look::toggle(menu.paths.into_iter().take(quick_look::LIMIT).collect())
-            }
+            FileAction::QuickLook => quick_look::toggle(
+                menu.paths.into_iter().take(quick_look::LIMIT).collect(),
+                cx.foreground_executor(),
+            ),
             FileAction::Rename => {
                 if let Some(path) = menu.paths.first() {
                     list.update(cx, |list, cx| list.begin_rename(path, window, cx));
@@ -2895,78 +2898,13 @@ impl FileBrowser {
             ))
             .when(editing, |bar| bar.child(self.path_editor(cx)))
             .when(!editing, |bar| {
-                bar.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .min_w(dp(0.))
-                        .ml(dp(6.))
-                        .overflow_hidden()
-                        .children(segments.into_iter().enumerate().flat_map(
-                            |(index, (label, path))| {
-                                let current = index == last;
-                                let separator = (index > 0).then(|| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(dp(2.))
-                                        .child(native_icons::symbol("chevron.right", 10.))
-                                        .into_any_element()
-                                });
-                                let target = path.clone();
-                                let segment = div()
-                                    .id(("path-segment", index))
-                                    .drag_over::<ExternalPaths>(|segment, _, _, _| {
-                                        segment.bg(rgb(0x1d4f7d))
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |this, paths: &ExternalPaths, _, cx| {
-                                            this.drop_files(
-                                                paths.paths().to_vec(),
-                                                target.clone(),
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .h(dp(24.))
-                                    .px(dp(6.))
-                                    .min_w(dp(0.))
-                                    .rounded(dp(radius::SM))
-                                    .text_color(rgb(if current && focused {
-                                        0xeeeeee
-                                    } else if current {
-                                        0xbbbbbb
-                                    } else if index > last {
-                                        0x666666
-                                    } else {
-                                        0xaaaaaa
-                                    }))
-                                    .when(current, |segment| {
-                                        segment
-                                            .flex_shrink_0()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                    })
-                                    // Short of room, the dimmed folders ahead
-                                    // give way before the path that leads here.
-                                    .when(index > last, |mut segment| {
-                                        segment.style().flex_shrink = Some(8.);
-                                        segment
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|segment| segment.bg(rgb(0x252525)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.navigate(path.clone(), window, cx);
-                                    }))
-                                    .child(div().min_w(dp(0.)).truncate().child(label))
-                                    .into_any_element();
-                                separator.into_iter().chain([segment])
-                            },
-                        )),
-                )
+                bar.child(breadcrumb::Breadcrumb::new(
+                    segments,
+                    last,
+                    focused,
+                    tab.id,
+                    cx.weak_entity(),
+                ))
             })
             .when(controls, |bar| bar.child(self.view_toggle(cx)))
             .child(self.pane_controls(tab_index, cx))
@@ -3036,7 +2974,7 @@ impl FileBrowser {
             ))
             .when(group.is_some(), |controls| {
                 controls.child(
-                    path_bar_button("Close Pane", close_pane_icon(), false, true).on_click(
+                    path_bar_button("Close Pane", ui::close_icon(10.), false, true).on_click(
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.close_tab(tab_index, window, cx);
@@ -3466,7 +3404,7 @@ impl FileBrowser {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(ui::close_icon()),
+                                        .child(ui::close_icon(10.)),
                                 )
                             }),
                     ),
@@ -4397,32 +4335,6 @@ fn path_bar_button(
         })
         .when(!enabled, |button| button.opacity(0.35))
         .child(icon)
-}
-
-/// Draws a square X at every zoom level.
-fn close_pane_icon() -> impl IntoElement {
-    use gpui::{LineCap, PathBuilder, PathStyle, StrokeOptions, canvas, point};
-
-    canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            let rem = window.rem_size();
-            let half = bounds.size.width / 2. - dp(1.75).to_pixels(rem);
-            let center = bounds.center();
-            let stroke = StrokeOptions::default()
-                .with_line_width(dp(1.25).to_pixels(rem).into())
-                .with_line_cap(LineCap::Round);
-            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(stroke));
-            path.move_to(point(center.x - half, center.y - half));
-            path.line_to(point(center.x + half, center.y + half));
-            path.move_to(point(center.x - half, center.y + half));
-            path.line_to(point(center.x + half, center.y - half));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(0xcccccc));
-            }
-        },
-    )
-    .size(dp(10.))
 }
 
 fn file_list_view(
