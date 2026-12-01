@@ -1598,7 +1598,7 @@ impl FileBrowser {
             Request::Trash(paths) => self.trash(paths.clone(), cx),
             Request::CopyPath(paths) => self.copy_paths(paths, cx),
             Request::NewFolder => self.new_folder(list.clone(), window, cx),
-            Request::Rename { from, name } => self.rename(from, name, cx),
+            Request::Rename { from, name } => self.rename(from, name, window, cx),
             Request::Drop { paths, into } => {
                 let tab = self.tabs.iter().find(|tab| tab.list == *list);
                 let into = match (into, tab) {
@@ -1893,12 +1893,11 @@ impl FileBrowser {
         .detach();
     }
 
-    fn rename(&mut self, from: &Path, name: &str, cx: &mut Context<Self>) {
+    fn rename(&mut self, from: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let to = match file_ops::rename(from, name) {
             Ok(to) => to,
             Err(error) => {
-                eprintln!("{error:#}");
-                ui::beep();
+                show_file_action_error("Couldn’t Rename Item", &error, window, cx);
                 return;
             }
         };
