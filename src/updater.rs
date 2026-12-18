@@ -17,12 +17,12 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 
-/// The GitHub repository ("owner/name") whose releases are this app's
+/// The numeric GitHub repository ID for this app’s
 /// updates, and the Apple team that signs them. Both are given only to
 /// official release builds, at compile time, by the maintainer's private
 /// release script; any other build has neither and never updates, so builds
 /// made from source never offer or try to install the official releases.
-const REPOSITORY: Option<&str> = option_env!("FILETREE_UPDATE_REPOSITORY");
+const REPOSITORY_ID: Option<&str> = option_env!("FILETREE_UPDATE_REPOSITORY_ID");
 const TEAM: Option<&str> = option_env!("FILETREE_RELEASE_TEAM");
 
 /// How often a running app looks for a new release, after launch.
@@ -76,7 +76,7 @@ impl Release {
 /// update source, running from an app bundle signed by its release team.
 /// Developer builds and builds made from source never do. Reads the app's signature; call off the UI thread.
 pub(super) fn supported() -> bool {
-    let Some(team) = TEAM.filter(|_| REPOSITORY.is_some() && !cfg!(debug_assertions)) else {
+    let Some(team) = TEAM.filter(|_| REPOSITORY_ID.is_some() && !cfg!(debug_assertions)) else {
         return false;
     };
     let Ok(bundle) = bundle() else {
@@ -97,8 +97,8 @@ pub(super) fn supported() -> bool {
 
 /// The latest release, if it is newer than this build.
 pub(super) fn check() -> Result<Option<Release>> {
-    let repository = REPOSITORY.context("This build has no update source")?;
-    let url = format!("https://api.github.com/repos/{repository}/releases/latest");
+    let repository_id = REPOSITORY_ID.context("This build has no update source")?;
+    let url = format!("https://api.github.com/repositories/{repository_id}/releases/latest");
     let body = run(Command::new("/usr/bin/curl")
         .args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--max-time", "20", "--max-filesize", "1000000"])

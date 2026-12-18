@@ -24,14 +24,19 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix
 # Spotlight skips folders named *.noindex, so dev builds never show up
 # beside the installed app when searching for Filetree.
 export CARGO_TARGET_DIR=target/bundle.noindex
-if [ -z "${FILETREE_UPDATE_REPOSITORY:-}" ] && [ -z "${FILETREE_RELEASE_TEAM:-}" ]; then
+if [ -z "${FILETREE_UPDATE_REPOSITORY_ID:-}" ] && [ -z "${FILETREE_RELEASE_TEAM:-}" ]; then
     cargo build --release --features dev-tools
 else
+    # A numeric ID keeps the repository owner's handle out of the app.
+    case "${FILETREE_UPDATE_REPOSITORY_ID:-}" in
+        ''|*[!0-9]*) echo "Expected a numeric GitHub repository ID." >&2; exit 1 ;;
+    esac
+    : "${FILETREE_RELEASE_TEAM:?Missing release signing team}"
     cargo build --release
 fi
 binary="$CARGO_TARGET_DIR/release/filetree"
-if strings "$binary" | grep -F -q "$HOME"; then
-    echo "The binary still contains $HOME; not bundling it." >&2
+if LC_ALL=C grep -aFq -e "$HOME" -e '/Users/' -e '/var/folders/' "$binary"; then
+    echo "Found a local user path in the binary. Build stopped." >&2
     exit 1
 fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
