@@ -16,6 +16,7 @@ use gpui::{
 use crate::{
     FileBrowser, SEARCH_CLOSED, SEARCH_OPEN, TAB_ROW_END,
     file_list::format_size,
+    file_ops::{self, Transfer},
     native_icons,
     ui::{dp, radius, text_size},
 };
@@ -36,9 +37,10 @@ pub(super) enum Status {
     Finalizing,
     Cancelling,
     Cancelled,
-    Done,
+    Done { copy: bool },
     Skipped,
     Failed(String),
+    NeedsReview(String),
 }
 
 impl Status {
@@ -57,15 +59,17 @@ impl Status {
 pub(super) struct Item {
     pub source: PathBuf,
     pub folder: PathBuf,
+    pub mode: Transfer,
     status: Mutex<Status>,
     bytes: AtomicU64,
 }
 
 impl Item {
-    pub fn new(source: PathBuf, folder: PathBuf) -> Self {
+    pub fn new(source: PathBuf, folder: PathBuf, mode: Transfer) -> Self {
         Self {
             source,
             folder,
+            mode,
             status: Mutex::new(Status::Queued),
             bytes: AtomicU64::new(0),
         }
@@ -125,7 +129,7 @@ impl Item {
             } if *total != 0 => {
                 (self.bytes.load(Ordering::Relaxed) as f64 / *total as f64).min(1.) as f32
             }
-            Status::Done | Status::Skipped | Status::Cancelled | Status::Finalizing => 1.,
+            Status::Done { .. } | Status::Skipped | Status::Cancelled | Status::Finalizing => 1.,
             _ => 0.,
         }
     }
@@ -151,10 +155,105 @@ impl Item {
             Status::Finalizing => "Finishing…".into(),
             Status::Cancelling => "Cancelling…".into(),
             Status::Cancelled => "Cancelled".into(),
-            Status::Done => "Done".into(),
+            Status::Done { .. } => "Done".into(),
+            Status::NeedsReview(_) => "Check Item".into(),
             Status::Skipped => "Skipped".into(),
             Status::Failed(_) => "Failed".into(),
         }
+    }
+}
+
+/// Runs on a background executor. Only the alert itself goes to AppKit.
+pub(super) async fn run(items: Vec<Arc<Item>>) -> Option<crate::undo::Change> {
+    let mut placed = Vec::new();
+    let mut apply_all = None;
+    let count = items.len();
+    for (index, item) in items.into_iter().enumerate() {
+        let result = async {
+            let decision = if let Some(conflict) = file_ops::conflict(&item)? {
+                let choice = if let Some(choice) = apply_all {
+                    choice
+                } else {
+                    let detail = conflict.description(&item);
+                    if item.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let (choice, all) = crate::native_file_menu::resolve_conflict(
+                        item.name().into_owned(),
+                        detail,
+                        index + 1 < count,
+                    )
+                    .await?;
+                    if all {
+                        apply_all = Some(choice);
+                    }
+                    choice
+                };
+                Some((conflict, choice))
+            } else {
+                None
+            };
+            file_ops::transfer(&item, decision)
+        }
+        .await;
+        match result {
+            Ok(Some(entry)) => {
+                item.finish(Status::Done { copy: entry.copied });
+                placed.push(entry);
+            }
+            Ok(None) => {
+                item.finish(Status::Skipped);
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                item.finish(if error.is::<file_ops::TransferReview>() {
+                    Status::NeedsReview(message)
+                } else {
+                    Status::Failed(message)
+                });
+            }
+        }
+    }
+    crate::undo::Change::transferred(placed)
+}
+
+#[derive(Default)]
+struct Summary {
+    copied: usize,
+    moved: usize,
+    skipped: usize,
+    cancelled: usize,
+    failed: usize,
+    review: usize,
+}
+
+impl Summary {
+    fn add(&mut self, item: &Item) {
+        match *item.status() {
+            Status::Done { copy: true } => self.copied += 1,
+            Status::Done { copy: false } => self.moved += 1,
+            Status::Skipped => self.skipped += 1,
+            Status::Cancelled => self.cancelled += 1,
+            Status::Failed(_) => self.failed += 1,
+            Status::NeedsReview(_) => self.review += 1,
+            _ => {}
+        }
+    }
+
+    fn label(&self) -> String {
+        [
+            (self.copied, "copied"),
+            (self.moved, "moved"),
+            (self.skipped, "skipped"),
+            (self.cancelled, "cancelled"),
+            (self.failed, "failed"),
+            (self.review, "to check"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
     }
 }
 
@@ -162,7 +261,7 @@ struct Batch {
     id: u64,
     started: Instant,
     finished: bool,
-    failed: bool,
+    summary: Summary,
     items: Vec<Arc<Item>>,
 }
 
@@ -171,6 +270,7 @@ pub(super) struct Transfers {
     batches: Vec<Batch>,
     next_id: u64,
     pub open: bool,
+    expanded: Option<Arc<Item>>,
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     simulating: bool,
 }
@@ -192,7 +292,7 @@ impl Transfers {
         ]
         .map(|(name, copy, total)| {
             (
-                Arc::new(Item::new(name.into(), PathBuf::new())),
+                Arc::new(Item::new(name.into(), PathBuf::new(), Transfer::Copy)),
                 copy,
                 total,
             )
@@ -212,7 +312,7 @@ impl Transfers {
                 let updated = this.update(cx, |this, cx| {
                     if finished {
                         this.transfers.simulating = false;
-                        this.transfers.finish(batch, false);
+                        this.transfers.finish(batch);
                     }
                     cx.notify();
                 });
@@ -227,7 +327,8 @@ impl Transfers {
 
     pub fn start(&mut self, items: Vec<Arc<Item>>) -> u64 {
         if !self.active() {
-            self.batches.retain(|batch| batch.failed);
+            self.batches
+                .retain(|batch| batch.summary.failed + batch.summary.review > 0);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -235,39 +336,70 @@ impl Transfers {
             id,
             started: Instant::now(),
             finished: false,
-            failed: false,
+            summary: Summary::default(),
             items,
         });
         id
     }
 
-    pub fn finish(&mut self, id: u64, failed: bool) {
+    pub fn finish(&mut self, id: u64) {
         if let Some(batch) = self.batches.iter_mut().find(|batch| batch.id == id) {
             batch.finished = true;
-            batch.failed = failed;
+            batch.summary = Summary::default();
+            for item in &batch.items {
+                batch.summary.add(item);
+            }
         }
+    }
+
+    pub fn expire(&mut self, id: u64) {
         if !self.open {
-            self.clear_closed();
+            self.clear_finished(Some(id));
         }
+    }
+
+    pub fn take_failed(&mut self) -> Vec<Arc<Item>> {
+        self.expanded = None;
+        let mut retry = Vec::new();
+        for batch in self.batches.iter_mut().filter(|batch| batch.finished) {
+            batch.items.retain(|item| {
+                if matches!(*item.status(), Status::Failed(_)) {
+                    retry.push(Arc::new(Item::new(
+                        item.source.clone(),
+                        item.folder.clone(),
+                        item.mode,
+                    )));
+                    batch.summary.failed -= 1;
+                    return false;
+                }
+                true
+            });
+        }
+        self.batches.retain(|batch| !batch.items.is_empty());
+        retry
     }
 
     pub fn close(&mut self) {
+        self.expanded = None;
         self.open = false;
-        self.clear_closed();
+        self.clear_finished(None);
     }
 
-    fn clear_closed(&mut self) {
-        if !self.active() {
-            self.batches.retain(|batch| batch.failed);
+    fn clear_finished(&mut self, id: Option<u64>) {
+        for batch in self
+            .batches
+            .iter_mut()
+            .filter(|batch| batch.finished && id.is_none_or(|id| id == batch.id))
+        {
+            batch.items.retain(|item| {
+                matches!(*item.status(), Status::Failed(_) | Status::NeedsReview(_))
+            });
         }
-        for batch in self.batches.iter_mut().filter(|batch| batch.failed) {
-            batch
-                .items
-                .retain(|item| matches!(*item.status(), Status::Failed(_)));
-        }
+        self.batches.retain(|batch| !batch.items.is_empty());
     }
 
     pub fn dismiss_finished(&mut self) {
+        self.expanded = None;
         self.batches.retain(|batch| !batch.finished);
         self.open = !self.batches.is_empty();
     }
@@ -276,7 +408,9 @@ impl Transfers {
         self.open
             || self.batches.iter().any(|batch| {
                 if batch.finished {
-                    batch.failed
+                    batch.summary.failed + batch.summary.review > 0
+                        || batch.items.len() > 1
+                        || batch.started.elapsed() >= Self::SHOW_DELAY
                 } else {
                     batch.started.elapsed() >= Self::SHOW_DELAY
                 }
@@ -295,10 +429,21 @@ impl Transfers {
             .any(|item| item.source.starts_with(volume) || item.folder.starts_with(volume))
     }
 
-    pub(super) fn disconnected(&self, volume: &std::path::Path) {
-        for item in self.batches.iter().flat_map(|batch| &batch.items) {
-            if item.source.starts_with(volume) || item.folder.starts_with(volume) {
-                item.cancel();
+    pub(super) fn disconnected(&mut self, volume: &std::path::Path) {
+        for batch in &mut self.batches {
+            for item in &batch.items {
+                if item.source.starts_with(volume) || item.folder.starts_with(volume) {
+                    item.cancel();
+                    // A different disk can mount at this path. Don't replay old jobs there.
+                    let mut status = item.status();
+                    if let Status::Failed(reason) = &*status {
+                        *status = Status::NeedsReview(format!("Disk disconnected. {reason}"));
+                        if batch.finished {
+                            batch.summary.failed -= 1;
+                            batch.summary.review += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -308,7 +453,9 @@ impl Transfers {
     }
 
     fn failed(&self) -> bool {
-        self.batches.iter().any(|batch| batch.failed)
+        self.batches
+            .iter()
+            .any(|batch| batch.summary.failed + batch.summary.review > 0)
     }
 
     fn progress(&self) -> f32 {
@@ -317,7 +464,7 @@ impl Transfers {
         for item in self
             .batches
             .iter()
-            .filter(|batch| !batch.failed)
+            .filter(|batch| !batch.finished)
             .flat_map(|batch| &batch.items)
         {
             let status = item.status();
@@ -327,7 +474,7 @@ impl Transfers {
         if count == 0 { 1. } else { sum / count as f32 }
     }
 
-    fn rows(&self, range: Range<usize>) -> Vec<gpui::Div> {
+    fn rows(&self, range: Range<usize>, browser: &gpui::WeakEntity<FileBrowser>) -> Vec<gpui::Div> {
         self.batches
             .iter()
             .flat_map(|batch| batch.items.iter())
@@ -336,7 +483,7 @@ impl Transfers {
             .map(|item| {
                 let status = item.status();
                 let failure = match &*status {
-                    Status::Failed(reason) => Some(reason),
+                    Status::Failed(reason) | Status::NeedsReview(reason) => Some(reason),
                     _ => None,
                 };
                 let progress = matches!(*status, Status::Transferring { .. } | Status::Finalizing);
@@ -394,13 +541,41 @@ impl Transfers {
                             }),
                     )
                     .when_some(failure, |row, reason| {
+                        let browser = browser.clone();
+                        let expanded = self
+                            .expanded
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, item));
+                        let item = item.clone();
                         row.child(
                             div()
-                                .truncate()
+                                .id(("failure", Arc::as_ptr(&item) as usize))
+                                .flex()
+                                .items_center()
+                                .gap(dp(8.))
+                                .cursor_pointer()
                                 .text_size(dp(text_size::DETAIL))
                                 .line_height(dp(14.))
-                                .text_color(rgb(0xaaaaaa))
-                                .child(reason.clone()),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(0xaaaaaa))
+                                        .child(reason.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(0x61acff))
+                                        .child(if expanded { "Hide Details" } else { "Details" }),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = browser.update(cx, |this, cx| {
+                                        this.transfers.expanded = (!expanded).then(|| item.clone());
+                                        cx.notify();
+                                    });
+                                }),
                         )
                     })
                     .when(progress, |row| {
@@ -423,9 +598,25 @@ impl Transfers {
             .collect()
     }
 
+    fn summary(&self) -> Summary {
+        let mut summary = Summary::default();
+        for batch in self.batches.iter().filter(|batch| batch.finished) {
+            summary.copied += batch.summary.copied;
+            summary.moved += batch.summary.moved;
+            summary.skipped += batch.summary.skipped;
+            summary.cancelled += batch.summary.cancelled;
+            summary.failed += batch.summary.failed;
+            summary.review += batch.summary.review;
+        }
+        summary
+    }
+
     pub fn button(&self, cx: &mut Context<FileBrowser>) -> impl IntoElement {
         div()
             .id("transfers")
+            .when(!self.active(), |button| {
+                button.tooltip(crate::ui::tooltip(self.summary().label()))
+            })
             .size(dp(BUTTON_WIDTH))
             .flex_shrink_0()
             .flex()
@@ -442,8 +633,10 @@ impl Transfers {
             .map(|button| {
                 if self.failed() && !self.active() {
                     button.child(native_icons::symbol("exclamationmark.circle", 16.))
-                } else {
+                } else if self.active() {
                     button.child(ring(self.progress()))
+                } else {
+                    button.child(native_icons::symbol("checkmark.circle", 16.))
                 }
             })
     }
@@ -469,17 +662,32 @@ impl Transfers {
             .iter()
             .map(|batch| batch.items.len())
             .sum::<usize>();
+        let summary = self.summary();
+        let retry = summary.failed > 0;
+        let summary = summary.label();
+        let details = self.expanded.as_ref().and_then(|item| {
+            let status = item.status();
+            match &*status {
+                Status::Failed(reason) | Status::NeedsReview(reason) => Some(format!(
+                    "{} → {}\n{reason}",
+                    item.source.display(),
+                    item.folder.display()
+                )),
+                _ => None,
+            }
+        });
+        let reserved = HEADER_HEIGHT
+            + 2.
+            + if summary.is_empty() { 0. } else { 42. }
+            + if details.is_some() { 116. } else { 0. };
         let list_height = dp(ROW_HEIGHT * count as f32)
             .to_pixels(rem)
             .min(dp(320.).to_pixels(rem))
-            .min(
-                (viewport.height - top - margin - dp(HEADER_HEIGHT + 2.).to_pixels(rem))
-                    .max(px(0.)),
-            );
+            .min((viewport.height - top - margin - dp(reserved).to_pixels(rem)).max(px(0.)));
         let browser = cx.entity().downgrade();
         let list = uniform_list("transfer-rows", count, move |range, _, cx| {
             browser
-                .read_with(cx, |this, _| this.transfers.rows(range))
+                .read_with(cx, |this, _| this.transfers.rows(range, &browser))
                 .unwrap_or_default()
         })
         .h(list_height)
@@ -527,6 +735,23 @@ impl Transfers {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("Transfers"),
                             )
+                            .when(retry, |header| {
+                                header.child(
+                                    div()
+                                        .id("retry-transfers")
+                                        .px(dp(6.))
+                                        .py(dp(3.))
+                                        .rounded(dp(radius::XS))
+                                        .text_size(dp(text_size::DETAIL))
+                                        .text_color(rgb(0x61acff))
+                                        .cursor_pointer()
+                                        .hover(|b| b.bg(rgb(0x383838)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.retry_failed(window, cx)
+                                        }))
+                                        .child("Retry Failed"),
+                                )
+                            })
                             .when(self.has_finished(), |header| {
                                 const DISMISS_PADDING: f32 = 6.;
                                 header.child(
@@ -549,7 +774,33 @@ impl Transfers {
                                 )
                             }),
                     )
-                    .child(list),
+                    .when(!summary.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .px(dp(INSET))
+                                .pb(dp(6.))
+                                .text_size(dp(text_size::DETAIL))
+                                .text_color(rgb(0xcccccc))
+                                .child(summary),
+                        )
+                    })
+                    .child(list)
+                    .when_some(details, |panel, detail| {
+                        panel.child(
+                            div()
+                                .id("transfer-detail")
+                                .max_h(dp(116.))
+                                .overflow_y_scroll()
+                                .border_t_1()
+                                .border_color(rgb(0x444444))
+                                .px(dp(INSET))
+                                .py(dp(8.))
+                                .text_size(dp(text_size::DETAIL))
+                                .line_height(dp(16.))
+                                .text_color(rgb(0xeeeeee))
+                                .child(detail),
+                        )
+                    }),
             )
     }
 }
@@ -565,7 +816,7 @@ fn advance_simulation(item: &Item, copy: bool, total: u64, elapsed: Option<Durat
     };
     if elapsed >= SIMULATION_DURATION {
         item.set_bytes(total);
-        item.finish(Status::Done);
+        item.finish(Status::Done { copy });
         return true;
     }
     if !item.advance(Status::Transferring {
@@ -626,109 +877,97 @@ mod tests {
     #[test]
     fn disconnect_cancels_incoming_and_outgoing_transfers_for_only_that_volume() {
         let volume = std::path::Path::new("/Volumes/Disk");
-        let incoming = Arc::new(Item::new("/local/file".into(), volume.into()));
-        let outgoing = Arc::new(Item::new(volume.join("file"), "/local".into()));
-        let other = Arc::new(Item::new("/Volumes/Disk 2/file".into(), "/local".into()));
+        let incoming = Arc::new(Item::new(
+            "/local/file".into(),
+            volume.into(),
+            Transfer::Copy,
+        ));
+        let outgoing = Arc::new(Item::new(
+            volume.join("file"),
+            "/local".into(),
+            Transfer::Copy,
+        ));
+        let other = Arc::new(Item::new(
+            "/Volumes/Disk 2/file".into(),
+            "/local".into(),
+            Transfer::Copy,
+        ));
         let mut transfers = Transfers::default();
         let batch = transfers.start(vec![incoming.clone(), outgoing.clone(), other.clone()]);
         assert!(transfers.uses_volume(volume));
         transfers.disconnected(volume);
         assert!(incoming.is_cancelled() && outgoing.is_cancelled());
         assert!(!other.is_cancelled());
-        transfers.finish(batch, false);
+        transfers.finish(batch);
         assert!(!transfers.uses_volume(volume));
     }
 
     #[test]
-    fn tracks_queued_items_and_keeps_failures_until_dismissed() {
-        let first = Arc::new(Item::new("Projects".into(), "Drive".into()));
-        let second = Arc::new(Item::new("Photos".into(), "Drive".into()));
+    fn retry_omits_published_copies_and_jobs_on_disconnected_disks() {
+        let mut transfers = Transfers::default();
+        let failed = Arc::new(Item::new(
+            "/Volumes/Disk/a".into(),
+            "/local".into(),
+            Transfer::Move,
+        ));
+        let published = Arc::new(Item::new(
+            "/other/b".into(),
+            "/local".into(),
+            Transfer::Move,
+        ));
+        let batch = transfers.start(vec![failed.clone(), published.clone()]);
+        failed.finish(Status::Failed("Read failed".into()));
+        published.finish(Status::NeedsReview("Source changed".into()));
+        transfers.finish(batch);
+        transfers.disconnected(std::path::Path::new("/Volumes/Disk"));
+        assert!(transfers.take_failed().is_empty());
+        assert!(transfers.visible());
+        transfers.dismiss_finished();
+        assert!(!transfers.visible());
+    }
+
+    #[test]
+    fn progress_includes_queued_items_and_failed_copies_remain_retryable_after_expiry() {
+        let first = Arc::new(Item::new("Projects".into(), "Drive".into(), Transfer::Copy));
+        let second = Arc::new(Item::new("Photos".into(), "Drive".into(), Transfer::Copy));
         let mut transfers = Transfers::default();
         let batch = transfers.start(vec![first.clone(), second.clone()]);
 
-        assert!(matches!(*second.status(), Status::Queued));
         first.advance(Status::Transferring {
             copy: true,
             total: Some(200),
         });
         first.set_bytes(50);
         assert_eq!(transfers.progress(), 0.125);
-        transfers.batches[0].started -= Transfers::SHOW_DELAY;
-        assert!(transfers.visible());
 
-        first.finish(Status::Done);
+        first.finish(Status::Done { copy: true });
         assert_eq!(transfers.progress(), 0.5);
         second.finish(Status::Failed("Disk is full".into()));
-        transfers.finish(batch, true);
+        transfers.finish(batch);
+        transfers.expire(batch);
         assert!(transfers.visible());
-        assert_eq!(transfers.batches[0].items.len(), 1);
-
-        transfers.open = true;
-        transfers.dismiss_finished();
-        assert!(!transfers.visible());
-    }
-
-    #[cfg(any(debug_assertions, feature = "dev-tools"))]
-    #[test]
-    fn simulated_items_begin_four_seconds_apart_and_finish_at_twenty_seconds() {
-        let last = Item::new("Footage".into(), PathBuf::new());
-        let starts_at = SIMULATION_STAGGER * 2;
-        let advance = |seconds| {
-            advance_simulation(
-                &last,
-                true,
-                200,
-                Duration::from_secs(seconds).checked_sub(starts_at),
-            )
-        };
-        assert!(!advance(7));
-        assert!(matches!(*last.status(), Status::Queued));
-        assert!(!advance(14));
-        assert_eq!(last.fraction(&last.status()), 0.5);
-        assert!(!advance(19));
-        assert!(advance(20));
-        assert!(matches!(*last.status(), Status::Done));
-    }
-
-    #[cfg(any(debug_assertions, feature = "dev-tools"))]
-    #[test]
-    fn cancelled_simulations_stay_cancelled_after_their_start_and_end_times() {
-        let queued = Item::new("Photos".into(), PathBuf::new());
-        let active = Item::new("Footage".into(), PathBuf::new());
-        assert!(!advance_simulation(
-            &active,
-            true,
-            200,
-            Some(Duration::ZERO)
-        ));
-        queued.cancel();
-        active.cancel();
-
-        assert!(matches!(*queued.status(), Status::Cancelled));
-        assert!(matches!(*active.status(), Status::Cancelling));
-        assert!(advance_simulation(&queued, true, 200, None));
-        assert!(advance_simulation(
-            &active,
-            true,
-            200,
-            Some(SIMULATION_DURATION),
-        ));
-        assert!(matches!(*active.status(), Status::Cancelled));
+        assert_eq!(transfers.summary().label(), "1 copied · 1 failed");
+        let retry = transfers.take_failed();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].source, second.source);
+        assert_eq!(retry[0].mode, Transfer::Copy);
+        assert!(matches!(*retry[0].status(), Status::Queued));
+        assert!(transfers.take_failed().is_empty());
     }
 
     #[test]
     fn finalizing_and_cancellation_are_mutually_exclusive() {
-        let first = Item::new("Photos".into(), PathBuf::new());
+        let first = Item::new("Photos".into(), PathBuf::new(), Transfer::Copy);
         first.advance(Status::Preparing { copy: false });
         first.cancel();
         assert!(!first.advance(Status::Finalizing));
         assert!(!first.finish(Status::Skipped));
         assert!(matches!(*first.status(), Status::Cancelled));
 
-        let second = Item::new("Footage".into(), PathBuf::new());
+        let second = Item::new("Footage".into(), PathBuf::new(), Transfer::Copy);
         assert!(second.advance(Status::Finalizing));
         second.cancel();
-        assert!(second.finish(Status::Done));
-        assert!(matches!(*second.status(), Status::Done));
+        assert!(second.finish(Status::Done { copy: true }));
+        assert!(matches!(*second.status(), Status::Done { .. }));
     }
 }

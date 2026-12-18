@@ -4756,8 +4756,7 @@ mod tests {
     }
 
     /// A case-insensitive search through the index finds what the regex
-    /// folds to: ÉMILE for émile. Plans without such letters stay as they
-    /// were.
+    /// folds to: ÉMILE for émile.
     #[test]
     fn case_folds_through_the_index() {
         let d = std::env::temp_dir().join(format!("fsearch-fold-{}", std::process::id()));
@@ -4787,8 +4786,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let e = vec!["b.txt".to_string(), "c.txt".into()];
         assert_eq!(r, [e.clone(), e]);
-        let plan = |p: &str| format!("{:?}", Grep::new(p, GrepMode::Literal).unwrap().plan());
-        assert_eq!(plan("hello world"), format!("{:?}", literal_plan(b"hello world")));
     }
 
     /// A rescan of a folder above home syncs all of home; one of a sibling

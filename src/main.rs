@@ -430,8 +430,11 @@ struct FileBrowser {
     menu_recent: Vec<path_completion::Completion>,
     folders: folder_cache::FolderCache<FileEntry>,
     /// The folder listed for ⌘K path completion, and its children.
-    path_children: Option<(PathBuf, Rc<[path_completion::Child]>)>,
-    path_read: Option<(PathBuf, gpui::Task<()>)>,
+    path_children: Option<(PathBuf, Arc<Vec<path_completion::Child>>)>,
+    path_query: String,
+    path_matches: Vec<path_completion::Completion>,
+    path_match_task: Option<gpui::Task<()>>,
+    path_read: Option<(PathBuf, SearchJob)>,
     sidebar: sidebar::Sidebar,
     zoom: ui::Zoom,
     tabs: Vec<BrowserTab>,
@@ -616,6 +619,9 @@ impl FileBrowser {
             menu_recent: Vec::new(),
             folders: folder_cache::FolderCache::new(),
             path_children: None,
+            path_query: String::new(),
+            path_matches: Vec::new(),
+            path_match_task: None,
             path_read: None,
             sidebar: sidebar::Sidebar::new(session.sidebar),
             zoom: ui::Zoom::restore(session.zoom),
@@ -693,7 +699,7 @@ impl FileBrowser {
             let Some(layout) = layout else { continue };
             let panes = layout.panes();
             let distinct = panes.iter().collect::<std::collections::HashSet<_>>().len();
-            if panes.len() > 1
+            if (2..=panes::LIMIT).contains(&panes.len())
                 && distinct == panes.len()
                 && panes.iter().all(|&pane| browser.group_of(pane).is_none())
             {
@@ -911,6 +917,9 @@ impl FileBrowser {
         cx: &mut Context<Self>,
     ) {
         self.settings.show_hidden_files = !self.settings.show_hidden_files;
+        if self.command_menu_open || self.path_edit.is_some() {
+            self.read_children_for(&self.path_query.clone(), cx);
+        }
         if let Err(error) = storage::save(&self.settings_path, &self.settings) {
             eprintln!("Could not save settings: {error:#}");
         }
@@ -1364,28 +1373,24 @@ impl FileBrowser {
                         SearchSource::Index(index, scope) => index.search(&query, scope.as_deref()),
                         SearchSource::Folder(index) => index.search(&query),
                     }
-                    .and_then(|paths| file_list::read_entries(paths, &flag))
+                    .and_then(|results| {
+                        let limit = results.truncated.then_some(results.paths.len());
+                        file_list::read_entries(results.paths, &flag)
+                            .map(|entries| (entries, limit))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(index) = this.tabs.iter().position(|tab| tab.id == id) else {
                     return;
                 };
-                let result = result.map(|entries| this.visible(entries.into(), true));
+                let result =
+                    result.map(|(entries, limit)| (this.visible(entries.into(), true), limit));
                 let tab = &mut this.tabs[index];
                 tab.search_job = None;
                 tab.loading = false;
                 tab.list.update(cx, |list, cx| match result {
-                    Ok(entries) if quiet => {
-                        list.reconcile_entries(entries, "No matching files", cx)
-                    }
-                    Ok(entries) => {
-                        let empty = entries.is_empty();
-                        list.set_entries(entries, cx);
-                        if empty {
-                            list.set_message(Some("No matching files".into()), cx);
-                        }
-                    }
+                    Ok((entries, limit)) => list.show_search_results(entries, limit, quiet, cx),
                     Err(error) => list.set_error(&error, cx),
                 });
                 this.refresh_stale_searches(cx);
@@ -1709,7 +1714,7 @@ impl FileBrowser {
 
     /// Adds a pane showing the focused pane's folder on `side` of it.
     fn split_pane(&mut self, side: panes::Side, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_menu_open = false;
+        self.close_command_menu(cx);
         let active = self.tabs[self.active_tab].id;
         let count = self
             .group_of(active)
@@ -1726,7 +1731,7 @@ impl FileBrowser {
 
     /// Moves the focused pane out to a tab of its own, after its old tab.
     fn move_pane_to_tab(&mut self, _: &MovePaneToTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_menu_open = false;
+        self.close_command_menu(cx);
         let active = self.tabs[self.active_tab].id;
         let Some(group) = self.group_of(active) else {
             return;
@@ -1921,6 +1926,17 @@ impl FileBrowser {
             FileAction::Copy => system::copy_files(&menu.paths),
             FileAction::CopyPath => self.copy_paths(&targets, cx),
             FileAction::Paste => self.paste(file_ops::Transfer::Copy, cx),
+            FileAction::ShowEnclosingFolder => {
+                if let Some(parent) = targets.first().and_then(|p| p.parent())
+                    && !self.ejecting.iter().any(|v| parent.starts_with(v))
+                {
+                    self.navigate(parent.to_owned(), window, cx);
+                    let tab = &mut self.tabs[self.active_tab];
+                    tab.list
+                        .update(cx, |list, cx| list.reveal_paths(&targets, cx));
+                    tab.reveal = targets;
+                }
+            }
             FileAction::ShowInFinder => system::show_in_finder(&targets),
             FileAction::Trash => self.trash(menu.paths, window, cx),
             FileAction::NewFolder => self.create_item(&list, file_ops::NewItem::Folder, window, cx),
@@ -2324,23 +2340,33 @@ impl FileBrowser {
         mode: file_ops::Transfer,
         cx: &mut Context<Self>,
     ) {
-        let mut changed: Vec<PathBuf> = Vec::new();
-        for (paths, folder) in &jobs {
-            changed.extend(
-                paths
-                    .iter()
-                    .filter_map(|path| path.parent().map(Path::to_path_buf)),
-            );
-            changed.push(folder.clone());
-        }
         let items: Vec<_> = jobs
             .into_iter()
             .flat_map(|(paths, folder)| {
                 paths
                     .into_iter()
-                    .map(move |path| Arc::new(transfers::Item::new(path, folder.clone())))
+                    .map(move |path| Arc::new(transfers::Item::new(path, folder.clone(), mode)))
             })
             .collect();
+        self.start_transfers(items, cx);
+    }
+
+    fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ejecting.is_empty() {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                "Disk Is Being Ejected",
+                Some("Wait for the disk to finish ejecting before trying again."),
+                &["OK"],
+                cx,
+            ));
+            return;
+        }
+        let items = self.transfers.take_failed();
+        self.start_transfers(items, cx);
+    }
+
+    fn start_transfers(&mut self, items: Vec<Arc<transfers::Item>>, cx: &mut Context<Self>) {
         if items.is_empty() {
             return;
         }
@@ -2353,36 +2379,23 @@ impl FileBrowser {
             return;
         }
         let batch = self.transfers.start(items.clone());
+        cx.notify();
         let worker = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let mut task = worker.spawn(async move {
-                use transfers::Status;
-
-                let mut placed = Vec::new();
-                let mut error = None;
-                for item in items {
-                    if error.is_some() {
-                        item.finish(Status::Skipped);
-                        continue;
+                let mut changed = HashSet::new();
+                for item in &items {
+                    if let Some(parent) = item.source.parent() {
+                        changed.insert(parent.to_owned());
                     }
-                    match file_ops::transfer(&item, mode) {
-                        Ok(Some(entry)) => {
-                            placed.push(entry);
-                            item.finish(Status::Done);
-                        }
-                        Ok(None) => {
-                            item.finish(Status::Skipped);
-                        }
-                        Err(failure) => {
-                            if item.finish(Status::Failed(format!("{failure:#}"))) {
-                                error = Some(failure);
-                            }
-                        }
-                    }
+                    changed.insert(item.folder.clone());
                 }
-                (undo::Change::transferred(placed), error)
+                (
+                    transfers::run(items).await,
+                    changed.into_iter().collect::<Vec<_>>(),
+                )
             });
-            let (change, error) = loop {
+            let (change, changed) = loop {
                 use futures::future::{Either, select};
 
                 match select(task, worker.timer(Duration::from_millis(100))).await {
@@ -2398,7 +2411,7 @@ impl FileBrowser {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                this.transfers.finish(batch, error.is_some());
+                this.transfers.finish(batch);
                 // Nothing moved, such as a drop where the items already are,
                 // stays silent.
                 if let Some(change) = &change {
@@ -2410,11 +2423,12 @@ impl FileBrowser {
                     }
                 }
                 this.undo.record(change);
-                if let Some(error) = error {
-                    eprintln!("{error:#}");
-                    ui::beep();
-                }
                 this.refresh_folders(&changed, cx);
+                cx.notify();
+            });
+            worker.timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.transfers.expire(batch);
                 cx.notify();
             });
         })
@@ -2496,10 +2510,11 @@ impl FileBrowser {
         self.folder_indexes
             .retain(|path, _| !path.starts_with(volume));
         self.folders.forget_volume(volume);
-        self.path_children
-            .take_if(|(folder, _)| folder.starts_with(volume));
-        self.path_read
-            .take_if(|(folder, _)| folder.starts_with(volume));
+        if path_completion::folder(&self.path_query, &self.home)
+            .is_some_and(|folder| folder.starts_with(volume))
+        {
+            self.clear_path_completions(cx);
+        }
         self.context_menu
             .take_if(|menu| menu.paths.iter().any(|p| p.starts_with(volume)));
         for tab in &mut self.tabs {
@@ -2729,7 +2744,7 @@ impl FileBrowser {
 
     /// Shows every tab's folder as rows or tiles, and remembers the choice.
     fn set_view(&mut self, view: storage::View, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_menu_open = false;
+        self.close_command_menu(cx);
         self.settings.view = view;
         if let Err(error) = storage::save(&self.settings_path, &self.settings) {
             eprintln!("Could not save settings: {error:#}");
@@ -2952,6 +2967,9 @@ impl FileBrowser {
 
     fn end_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.path_edit.take().is_some() {
+            if !self.command_menu_open {
+                self.clear_path_completions(cx);
+            }
             self.focus_list(window, cx);
             cx.notify();
         }
@@ -2963,14 +2981,15 @@ impl FileBrowser {
             return Vec::new();
         }
         let query = self.path_input.read(cx).text();
-        let Some(folder) = path_completion::folder(query, &self.home) else {
-            return Vec::new();
-        };
-        let children = match &self.path_children {
-            Some((listed, children)) if *listed == folder => &children[..],
-            _ => &[],
-        };
-        path_completion::completions(query, &self.home, children, self.settings.show_hidden_files)
+        self.matches_for(query)
+    }
+
+    fn matches_for(&self, query: &str) -> Vec<path_completion::Completion> {
+        if self.path_query == query {
+            self.path_matches.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Enter: the highlighted suggestion, else the typed path if it exists,
@@ -3121,7 +3140,7 @@ impl FileBrowser {
                 && let Some(index) = self.tab_index(id)
             {
                 self.tabs[index].list.update(cx, |list, cx| {
-                    list.hide_tile_motion();
+                    list.hide_motion();
                     cx.notify();
                 });
             }
@@ -3689,7 +3708,7 @@ impl FileBrowser {
         // The focused list may belong to the tab being removed. Restore a
         // surviving focus target before detaching it from GPUI's dispatch tree,
         // otherwise subsequent window shortcuts can lose their action route.
-        self.command_menu_open = false;
+        self.close_command_menu(cx);
         self.settings_open = false;
         self.focus.focus(window);
         let closed = self.tabs[index].id;
@@ -4013,21 +4032,11 @@ impl FileBrowser {
     fn menu_items(&self, cx: &App) -> Vec<MenuItem> {
         let query = self.command_search.read(cx).text();
         match path_completion::folder(query, &self.home) {
-            Some(folder) => {
-                let children = match &self.path_children {
-                    Some((listed, children)) if *listed == folder => &children[..],
-                    _ => &[],
-                };
-                path_completion::completions(
-                    query,
-                    &self.home,
-                    children,
-                    self.settings.show_hidden_files,
-                )
+            Some(_) => self
+                .matches_for(query)
                 .into_iter()
                 .map(MenuItem::Path)
-                .collect()
-            }
+                .collect(),
             // Recent files and folders matching the query first, then commands.
             None => path_completion::matching_recent(query, &self.menu_recent)
                 .into_iter()
@@ -4045,50 +4054,104 @@ impl FileBrowser {
         }
     }
 
+    fn close_command_menu(&mut self, cx: &mut Context<Self>) {
+        if self.command_menu_open {
+            self.command_menu_open = false;
+            self.clear_path_completions(cx);
+        }
+    }
+
+    fn clear_path_completions(&mut self, cx: &mut Context<Self>) {
+        self.path_read = None;
+        self.path_match_task = None;
+        self.path_matches.clear();
+        self.path_query.clear();
+        if let Some(children) = self.path_children.take() {
+            cx.background_executor()
+                .spawn(async move { drop(children) })
+                .detach();
+        }
+    }
+
     /// Lists the folder `query` is typing into for completions, off the UI
     /// thread and once per folder; shared by ⌘K and the path bar.
     fn read_children_for(&mut self, query: &str, cx: &mut Context<Self>) {
         let Some(folder) = path_completion::folder(query, &self.home) else {
+            self.clear_path_completions(cx);
             return;
         };
-        let listed = self
-            .path_children
-            .as_ref()
-            .is_some_and(|(listed, _)| *listed == folder);
-        let reading = self
+        self.path_query = query.to_owned();
+        self.path_match_task = None;
+        self.path_matches.clear();
+        if let Some((listed, children)) = &self.path_children
+            && *listed == folder
+        {
+            self.path_read = None;
+            self.match_paths(children.clone(), cx);
+            return;
+        }
+        if self
             .path_read
             .as_ref()
-            .is_some_and(|(reading, _)| *reading == folder);
-        if listed || reading {
+            .is_some_and(|(reading, _)| *reading == folder)
+        {
+            // Finish the current scan, then match only the most recent prefix.
             return;
         }
         let worker = cx.background_executor().clone();
         let key = folder.clone();
+        let previous = self.path_children.take();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
         let task = cx.spawn(async move |this, cx| {
             let path = folder.clone();
             let children = worker
-                .spawn(async move { path_completion::read_children(&path) })
+                .spawn(async move {
+                    drop(previous);
+                    Arc::new(path_completion::read_children(&path, &stop))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .path_read
-                    .as_ref()
-                    .is_some_and(|(reading, _)| *reading == folder)
-                {
-                    this.path_read = None;
+                if path_completion::folder(&this.path_query, &this.home).as_ref() != Some(&folder) {
+                    return;
                 }
-                this.path_children = Some((folder, children.into()));
-                cx.notify();
+                this.path_read = None;
+                this.path_children = Some((folder, children.clone()));
+                this.match_paths(children, cx);
             });
         });
-        self.path_read = Some((key, task));
+        self.path_read = Some((
+            key,
+            SearchJob {
+                cancelled,
+                _task: task,
+            },
+        ));
+    }
+
+    fn match_paths(&mut self, children: Arc<Vec<path_completion::Child>>, cx: &mut Context<Self>) {
+        let query = self.path_query.clone();
+        let home = self.home.clone();
+        let hidden = self.settings.show_hidden_files;
+        let worker = cx.background_executor().clone();
+        self.path_match_task = Some(cx.spawn(async move |this, cx| {
+            let matches = worker
+                .spawn(
+                    async move { path_completion::completions(&query, &home, &children, hidden) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.path_matches = matches;
+                cx.notify();
+            });
+        }));
     }
 
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MenuItem::Command(command) => window.dispatch_action(command.action(), cx),
             MenuItem::Path(completion) => {
-                self.command_menu_open = false;
+                self.close_command_menu(cx);
                 self.focus_list(window, cx);
                 self.open_paths(&[completion.path], window, cx);
                 cx.notify();
@@ -4383,7 +4446,7 @@ impl Render for FileBrowser {
             .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
                 this.settings_open = !this.settings_open;
                 if this.settings_open {
-                    this.command_menu_open = false;
+                    this.close_command_menu(cx);
                     this.default_file_manager = file_viewer::default_status();
                     this.tabs[this.active_tab]
                         .list
@@ -4401,16 +4464,17 @@ impl Render for FileBrowser {
             }))
             .on_action(cx.listener(|this, _: &ToggleCommandMenu, window, cx| {
                 this.settings_open = false;
-                this.command_menu_open = !this.command_menu_open;
                 if this.command_menu_open {
+                    this.close_command_menu(cx);
+                    this.focus_list(window, cx);
+                } else {
+                    this.command_menu_open = true;
                     this.tabs[this.active_tab]
                         .list
                         .update(cx, |list, cx| list.end_drag(cx));
                     this.menu_recent = path_completion::recent(&this.recent, &this.home);
                     this.command_search
                         .update(cx, |input, cx| input.open(window, cx));
-                } else {
-                    this.focus_list(window, cx);
                 }
                 cx.notify();
             }))
@@ -4450,7 +4514,7 @@ impl Render for FileBrowser {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
-                this.command_menu_open = false;
+                this.close_command_menu(cx);
                 this.focus_list(window, cx);
                 this.check_for_updates(window, cx);
             }))
@@ -4458,14 +4522,14 @@ impl Render for FileBrowser {
                 #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 let view =
                     view.on_action(cx.listener(|this, _: &SimulateFileTransfers, window, cx| {
-                        this.command_menu_open = false;
+                        this.close_command_menu(cx);
                         this.focus_list(window, cx);
                         this.transfers.simulate(cx);
                     }));
                 view
             })
             .on_action(cx.listener(|this, _: &ClearFileIndex, window, cx| {
-                this.command_menu_open = false;
+                this.close_command_menu(cx);
                 this.focus_list(window, cx);
                 this.index_progress.label = "Clearing".into();
                 this.index_progress.percent = 0.;
@@ -4597,7 +4661,7 @@ impl Render for FileBrowser {
             }))
             .on_action(cx.listener(|this, _: &ResetZoom, window, cx| {
                 this.zoom.reset();
-                this.command_menu_open = false;
+                this.close_command_menu(cx);
                 this.focus_list(window, cx);
                 cx.notify();
             }))
@@ -4922,6 +4986,7 @@ enum FileAction {
     Copy,
     CopyPath,
     Paste,
+    ShowEnclosingFolder,
     ShowInFinder,
     Trash,
     NewFolder,
@@ -4963,6 +5028,7 @@ impl FileAction {
             Self::Copy => "Copy",
             Self::CopyPath => "Copy Path",
             Self::Paste => "Paste",
+            Self::ShowEnclosingFolder => "Show in Enclosing Folder",
             Self::ShowInFinder => "Show in Finder",
             Self::Trash => "Move to Trash",
             Self::NewFolder => "New Folder",
@@ -5037,6 +5103,9 @@ impl FileAction {
             return folder_actions;
         }
         let mut items = vec![Some(Self::Open), Some(Self::OpenWith)];
+        if !can_create && paths.iter().all(|p| p.parent() == paths[0].parent()) {
+            items.push(Some(Self::ShowEnclosingFolder));
+        }
         if package {
             items.push(Some(Self::ShowPackageContents));
         }
@@ -5135,8 +5204,7 @@ fn file_info(paths: &[PathBuf], package: bool) -> anyhow::Result<String> {
         ("Created", metadata.created()),
         ("Modified", metadata.modified()),
     ] {
-        if let Ok(time) = time {
-            let time: chrono::DateTime<chrono::Local> = time.into();
+        if let Some(time) = time.ok().and_then(file_list::local_date) {
             let _ = write!(info, "\n{label} {}", time.format("%b %-d, %Y at %-I:%M %p"));
         }
     }
@@ -5377,31 +5445,37 @@ fn main() {
 
         let session: storage::Session = storage::load(&storage::session_path(&home));
         let bounds = initial_bounds(session.window, cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(bounds),
-                    // Extend the content underneath the native title bar and traffic lights.
-                    titlebar: Some(TitlebarOptions {
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    // The tab bar lives in the titlebar. AppKit would otherwise
-                    // move the window on any press there, so tabs could not be
-                    // dragged; the app moves it from the titlebar's empty parts.
-                    app_owns_titlebar_drag: true,
+        let window = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                // Extend the content underneath the native title bar and traffic lights.
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
                     ..Default::default()
-                },
-                move |window, cx| {
-                    window.set_window_title("Filetree");
-                    cx.new(|cx| {
-                        let browser = FileBrowser::new(home.clone(), session.clone(), window, cx);
-                        browser.focus_list(window, cx);
-                        browser
-                    })
-                },
-            )
-            .expect("failed to open Filetree window");
+                }),
+                // The tab bar lives in the titlebar. AppKit would otherwise
+                // move the window on any press there, so tabs could not be
+                // dragged; the app moves it from the titlebar's empty parts.
+                app_owns_titlebar_drag: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("Filetree");
+                cx.new(|cx| {
+                    let browser = FileBrowser::new(home.clone(), session.clone(), window, cx);
+                    browser.focus_list(window, cx);
+                    browser
+                })
+            },
+        );
+        let window = match window {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("Could not open Filetree window: {error:#}");
+                cx.quit();
+                return;
+            }
+        };
         cx.spawn(async move |cx| {
             while let Some(request) = file_viewer_requests.next().await {
                 if window

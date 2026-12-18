@@ -425,6 +425,7 @@ impl EntityInputHandler for SearchInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.last_layout = None;
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -448,6 +449,7 @@ impl EntityInputHandler for SearchInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.last_layout = None;
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -568,6 +570,13 @@ impl Element for TextElement {
             (content, style.color)
         };
 
+        // Shaping a single line rejects newlines. Preserve byte offsets for
+        // real file names and the input method.
+        let display_text = if display_text.contains(['\r', '\n']) {
+            display_text.replace(['\r', '\n'], " ").into()
+        } else {
+            display_text
+        };
         let run = TextRun {
             len: display_text.len(),
             font: style.font(),
@@ -688,14 +697,17 @@ impl Element for TextElement {
         {
             window.paint_quad(cursor);
         }
-        let line = prepaint.line.take().unwrap();
-        line.paint(
+        let Some(line) = prepaint.line.take() else {
+            return;
+        };
+        if let Err(error) = line.paint(
             bounds.origin - point(prepaint.scroll_offset, px(0.)),
             window.line_height(),
             window,
             cx,
-        )
-        .unwrap();
+        ) {
+            eprintln!("Could not draw input text: {error:#}");
+        }
 
         self.input.update(cx, |input, _cx| {
             input.scroll_offset = prepaint.scroll_offset;

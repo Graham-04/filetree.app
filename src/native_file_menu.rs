@@ -43,7 +43,56 @@ unsafe extern "C" {
     static AM_WORKFLOW: Class;
 }
 
-/// The only native UI here is the tag-entry dialog and the selected share service.
+/// Schedule AppKit work on the main queue, leaving the transfer worker
+/// free while the user compares the two items.
+pub(super) fn resolve_conflict(
+    name: String,
+    detail: String,
+    more: bool,
+) -> oneshot::Receiver<(crate::file_ops::Choice, bool)> {
+    use crate::file_ops::Choice;
+    later(move || {
+        // SAFETY: the main queue owns the alert until runModal returns.
+        // NSAlert retains its buttons and suppression checkbox.
+        unsafe {
+            let alert = StrongPtr::new(msg_send![class!(NSAlert), new]);
+            let title =
+                StrongPtr::new(NSString::alloc(nil).init_str(&format!("“{name}” already exists")));
+            let text = StrongPtr::new(NSString::alloc(nil).init_str(&detail));
+            let _: () = msg_send![*alert, setMessageText: *title];
+            let _: () = msg_send![*alert, setInformativeText: *text];
+            for label in ["Keep Both", "Skip", "Replace"] {
+                let string = StrongPtr::new(NSString::alloc(nil).init_str(label));
+                let button: id = msg_send![*alert, addButtonWithTitle: *string];
+                if label == "Skip" {
+                    let escape = StrongPtr::new(NSString::alloc(nil).init_str("\u{1b}"));
+                    let _: () = msg_send![button, setKeyEquivalent: *escape];
+                } else if label == "Replace" {
+                    let _: () = msg_send![button, setHasDestructiveAction: YES];
+                }
+            }
+            if more {
+                let _: () = msg_send![*alert, setShowsSuppressionButton: YES];
+                let check: id = msg_send![*alert, suppressionButton];
+                let label = StrongPtr::new(NSString::alloc(nil).init_str("Apply to All"));
+                let _: () = msg_send![check, setTitle: *label];
+            }
+            let result: isize = msg_send![*alert, runModal];
+            let choice = match result {
+                1000 => Choice::KeepBoth,
+                1002 => Choice::Replace,
+                _ => Choice::Skip,
+            };
+            let all = more && {
+                let check: id = msg_send![*alert, suppressionButton];
+                let state: isize = msg_send![check, state];
+                state == 1
+            };
+            (choice, all)
+        }
+    })
+}
+
 pub(super) fn request_tag() -> oneshot::Receiver<Option<String>> {
     later(ask_tag)
 }
@@ -154,7 +203,7 @@ fn ask_tag() -> Option<String> {
     }
 }
 
-fn later<T: 'static>(task: impl FnOnce() -> T + 'static) -> oneshot::Receiver<T> {
+fn later<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
     let (send, receive) = oneshot::channel();
     let work = RefCell::new(Some((task, send)));
     // SAFETY: NSOperationQueue retains its copied block and invokes it once

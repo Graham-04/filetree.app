@@ -5,6 +5,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::native_icons::FileIcon;
@@ -49,11 +50,15 @@ pub(super) fn folder(query: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Lists a folder's children, following symlinks to tell folders apart.
-pub(super) fn read_children(folder: &Path) -> Vec<Child> {
+pub(super) fn read_children(folder: &Path, cancelled: &AtomicBool) -> Vec<Child> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
     };
-    entries
+    let mut children: Vec<_> = entries
+        .take_while(|_| !cancelled.load(Ordering::Relaxed))
         .filter_map(Result::ok)
         .map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -72,7 +77,16 @@ pub(super) fn read_children(folder: &Path) -> Vec<Child> {
                 is_dir,
             }
         })
-        .collect()
+        .collect();
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    children.sort_unstable_by(|a, b| {
+        a.lowercase
+            .cmp(&b.lowercase)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    children
 }
 
 /// The typed path itself when it exists, then children of its folder whose
@@ -91,24 +105,19 @@ pub(super) fn completions(
     let needle = prefix.to_lowercase();
     let visible =
         |child: &&Child| show_hidden || needle.starts_with('.') || !child.name.starts_with('.');
-    let mut starts: Vec<&Child> = children
+    // Children are already sorted by the folder worker. Only construct
+    // paths and icon clones for suggestions that can actually be displayed.
+    let first = children.partition_point(|child| child.lowercase < needle);
+    let starts = children[first..]
         .iter()
-        .filter(visible)
-        .filter(|child| child.lowercase.starts_with(&needle))
-        .collect();
-    let mut contains: Vec<&Child> = children
-        .iter()
-        .filter(visible)
-        .filter(|child| {
-            !needle.is_empty()
-                && !needle.starts_with('.')
-                && !child.lowercase.starts_with(&needle)
-                && child.lowercase.contains(&needle)
-        })
-        .collect();
-    starts.sort_by(|a, b| a.lowercase.cmp(&b.lowercase));
-    contains.sort_by(|a, b| a.lowercase.cmp(&b.lowercase));
-
+        .take_while(|child| child.lowercase.starts_with(&needle))
+        .filter(visible);
+    let contains = children.iter().filter(visible).filter(|child| {
+        !needle.is_empty()
+            && !needle.starts_with('.')
+            && !child.lowercase.starts_with(&needle)
+            && child.lowercase.contains(&needle)
+    });
     let mut results = Vec::new();
     if prefix.is_empty() {
         results.push(Completion {
@@ -117,7 +126,11 @@ pub(super) fn completions(
             path: folder.clone(),
             is_dir: true,
         });
-    } else if let Some(exact) = children.iter().find(|child| child.name == prefix) {
+    } else if let Some(exact) = starts
+        .clone()
+        .take_while(|child| child.lowercase == needle)
+        .find(|child| child.name == prefix)
+    {
         let path = folder.join(&exact.name);
         results.push(Completion {
             label: display(&path, home),
@@ -126,11 +139,12 @@ pub(super) fn completions(
             icon: exact.icon.clone(),
         });
     }
+    let remaining = LIMIT - results.len();
     results.extend(
         starts
-            .into_iter()
             .chain(contains)
             .filter(|child| child.name != prefix)
+            .take(remaining)
             .map(|child| {
                 let path = folder.join(&child.name);
                 Completion {
@@ -141,7 +155,6 @@ pub(super) fn completions(
                 }
             }),
     );
-    results.truncate(LIMIT);
     results
 }
 

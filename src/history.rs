@@ -8,9 +8,10 @@ use std::{
 };
 
 const LIMIT: usize = 5_000;
-// Keep the latest selection intact even if it alone exceeds this budget.
-// Older visits retain their scroll offsets when their selection is evicted.
+// Clamp snapshots before cloning paths. This does not limit the active
+// selection or the number of files acted on by a command.
 const SELECTION_BUDGET: usize = 100_000;
+const SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A saved offset restores the viewport exactly. Without one, reveal the
 /// selected child when going up to a parent we haven't visited yet.
@@ -19,6 +20,33 @@ pub(super) struct Position {
     pub offset: Option<gpui::Point<gpui::Pixels>>,
     pub selected: Vec<PathBuf>,
     pub anchor: Option<PathBuf>,
+}
+
+impl Position {
+    pub(super) fn capture<'a>(
+        offset: gpui::Point<gpui::Pixels>,
+        paths: impl Iterator<Item = &'a Path>,
+        anchor: Option<&Path>,
+    ) -> Self {
+        let mut remaining = SNAPSHOT_BYTES;
+        let mut selected = Vec::new();
+        for path in paths {
+            let size = size_of::<PathBuf>() + path.as_os_str().len();
+            if selected.len() == SELECTION_BUDGET || size > remaining {
+                // A partial selection could cause a subsequent command to act
+                // on the wrong subset. Keep only the viewport and anchor.
+                selected = Vec::new();
+                break;
+            }
+            remaining -= size;
+            selected.push(path.to_owned());
+        }
+        Self {
+            offset: Some(offset),
+            selected,
+            anchor: anchor.map(Path::to_owned),
+        }
+    }
 }
 
 struct Visit {
@@ -245,20 +273,37 @@ mod tests {
     use gpui::{point, px};
 
     #[test]
+    fn oversized_selection_restores_viewport_without_a_partial_selection() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/work");
+        let offset = point(px(0.), px(-450.));
+        let anchor = Path::new("/work/last");
+        let long = folder.join("x".repeat(200));
+        let paths = std::iter::repeat_n(long.as_path(), 1_000_000);
+        history.remember(Position::capture(offset, paths, Some(anchor)));
+        history.visit(&mut folder, "/other".into());
+        assert!(history.go_back(&mut folder));
+        let restored = history.take_position().unwrap();
+        assert_eq!(restored.offset, Some(offset));
+        assert_eq!(restored.anchor.as_deref(), Some(anchor));
+        assert!(restored.selected.is_empty());
+    }
+
+    #[test]
     fn back_and_forward_restore_each_visit_even_before_a_read_finishes() {
         let mut history = History::default();
         let mut folder = PathBuf::from("/work");
-        let first = Position {
-            offset: Some(point(px(0.), px(-1543.5))),
-            selected: vec!["/work/a".into(), "/work/b".into()],
-            anchor: Some("/work/b".into()),
-        };
+        let first = Position::capture(
+            point(px(0.), px(-1543.5)),
+            [Path::new("/work/a"), Path::new("/work/b")].into_iter(),
+            Some(Path::new("/work/b")),
+        );
         let second = Position {
             offset: Some(point(px(0.), px(-32.))),
             selected: vec![],
             anchor: None,
         };
-        history.remember(first.clone());
+        history.remember(first);
         history.visit(&mut folder, "/other".into());
         history.visit(&mut folder, "/work".into());
         history.remember(second.clone());
@@ -271,8 +316,13 @@ mod tests {
         assert_eq!(history.take_position(), Some(second));
         assert!(history.go_back(&mut folder));
         assert!(history.go_back(&mut folder));
-        assert_eq!(history.take_position(), Some(first));
-        assert!(!history.restoring());
+        let restored = history.take_position().unwrap();
+        assert_eq!(
+            restored.selected,
+            [Path::new("/work/a"), Path::new("/work/b")]
+        );
+        assert_eq!(restored.anchor.as_deref(), Some(Path::new("/work/b")));
+        assert_eq!(restored.offset, Some(point(px(0.), px(-1543.5))));
     }
 
     #[test]

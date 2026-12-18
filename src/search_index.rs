@@ -555,13 +555,15 @@ impl SearchIndex {
             .with_file_name(format!("index-{}-{generation}.bin", std::process::id()));
         let _cleanup = StagedFile(staging.clone());
         built.save(&staging).context("Could not save index")?;
+        // Verify the staged map without blocking UI progress readers. A bad
+        // save must not displace the last known good cache.
+        let mapped = Index::load(&staging).context("Could not verify saved index")?;
         let mut state = self.lock();
         if state.generation != generation {
             let _ = fs::remove_file(staging);
             return Ok(());
         }
         fs::rename(&staging, &self.cache).context("Could not publish index")?;
-        let mapped = Index::load(&self.cache).context("Could not map saved index")?;
         state.index = Some(Arc::new(RwLock::new(Live::lazy(mapped))));
         state.progress = Progress {
             percent: 100.,
@@ -612,12 +614,12 @@ impl SearchIndex {
     /// A panic inside the search engine becomes an error for this query
     /// rather than taking down the app.
     /// Searches the index, within `scope`'s subtree when given.
-    pub(super) fn search(&self, text: &str, scope: Option<&Path>) -> Result<Vec<PathBuf>> {
+    pub(super) fn search(&self, text: &str, scope: Option<&Path>) -> Result<SearchResults> {
         std::panic::catch_unwind(AssertUnwindSafe(|| self.search_unguarded(text, scope)))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Search failed unexpectedly")))
     }
 
-    fn search_unguarded(&self, text: &str, scope: Option<&Path>) -> Result<Vec<PathBuf>> {
+    fn search_unguarded(&self, text: &str, scope: Option<&Path>) -> Result<SearchResults> {
         let live = self.live()?;
         let live = live.reading();
         search_live(&live, &self.home, text, scope, &self.roots)
@@ -677,7 +679,7 @@ impl FolderIndex {
         &self.folder
     }
 
-    pub(super) fn search(&self, text: &str) -> Result<Vec<PathBuf>> {
+    pub(super) fn search(&self, text: &str) -> Result<SearchResults> {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             search_live(
                 &self.live,
@@ -737,6 +739,11 @@ fn crawl(roots: &[PathBuf], mut step: impl FnMut(usize, usize, usize) -> bool) -
     listings
 }
 
+pub(super) struct SearchResults {
+    pub paths: Vec<PathBuf>,
+    pub truncated: bool,
+}
+
 /// Runs `text` against `live`, within `scope` when given, keeping results
 /// under `within` (the scaffold above the roots holds other folders' names).
 fn search_live(
@@ -745,7 +752,7 @@ fn search_live(
     text: &str,
     scope: Option<&Path>,
     within: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
+) -> Result<SearchResults> {
     let mut query = Query::parse(text, &home.to_string_lossy()).map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
         query.grep.is_none(),
@@ -762,6 +769,9 @@ fn search_live(
     if let Some(scope) = scope {
         query.scope = Some(scope.as_os_str().as_bytes().to_vec());
     }
+    // Ask for one more hit to distinguish an exact match count from truncation.
+    let limit = query.limit;
+    query.limit += 1;
     let hits = Searcher { live }.search(&query);
     let mut paths = Vec::with_capacity(hits.len());
     let mut bytes = Vec::new();
@@ -777,7 +787,9 @@ fn search_live(
             paths.push(path);
         }
     }
-    Ok(paths)
+    let truncated = paths.len() > limit;
+    paths.truncate(limit);
+    Ok(SearchResults { paths, truncated })
 }
 
 /// Whether `path` is a pruned folder or lies inside one, so its changes are

@@ -75,29 +75,39 @@ impl Titlebar {
 }
 
 fn align_traffic_lights(window: &Window, height: Pixels) -> Pixels {
-    // GPUI's macOS backend always supplies a live AppKit NSView handle.
-    let handle = HasWindowHandle::window_handle(window).expect("GPUI macOS window has a handle");
+    // Reserve space for controls while the window or buttons are detached.
+    let fallback = px(78.);
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return fallback;
+    };
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        unreachable!("This application uses the macOS backend")
+        return fallback;
     };
     // SAFETY: run during render on the main thread. The native views are borrowed
     // from the live GPUI window; no pointers escape or change ownership.
     unsafe {
         let view = handle.ns_view.as_ptr() as id;
         let native_window: id = msg_send![view, window];
+        if native_window == nil {
+            return fallback;
+        }
         let buttons: [id; 3] = [
             msg_send![native_window, standardWindowButton: 0_usize],
             msg_send![native_window, standardWindowButton: 1_usize],
             msg_send![native_window, standardWindowButton: 2_usize],
         ];
-        // Titled GPUI windows have all three standard window controls.
-        assert!(buttons.iter().all(|button| *button != nil));
+        if buttons.contains(&nil) {
+            return fallback;
+        }
         let close: NSRect = msg_send![buttons[0], frame];
         let minimize: NSRect = msg_send![buttons[1], frame];
         let spacing = minimize.origin.x - close.origin.x;
         let mut right_edge = 0.;
         for (index, button) in buttons.into_iter().enumerate() {
             let parent: id = msg_send![button, superview];
+            if parent == nil {
+                return fallback;
+            }
             let bounds: NSRect = msg_send![parent, bounds];
             let mut frame: NSRect = msg_send![button, frame];
             let origin = NSPoint::new(

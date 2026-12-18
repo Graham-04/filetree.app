@@ -127,11 +127,11 @@ pub(super) fn session_path(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Filetree/session.json")
 }
 
-/// Reads a JSON file. A missing file means defaults. An unreadable or invalid
+/// Reads a JSON file. A missing file means defaults. An invalid
 /// file is moved aside to `<name>.invalid.json` rather than being overwritten
 /// by the next save, so a hand edit gone wrong is never lost.
 pub(super) fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let text = match fs::read_to_string(path) {
+    let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return T::default(),
         Err(error) => {
@@ -139,13 +139,22 @@ pub(super) fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
             return T::default();
         }
     };
-    match serde_json::from_str(&text) {
+    match serde_json::from_slice(&text) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("Invalid data in {}: {error}", path.display());
-            let aside = path.with_extension("invalid.json");
-            if let Err(error) = fs::rename(path, &aside) {
-                eprintln!("Could not move aside {}: {error}", path.display());
+            for attempt in 1.. {
+                let aside = if attempt == 1 {
+                    path.with_extension("invalid.json")
+                } else {
+                    path.with_extension(format!("invalid-{attempt}.json"))
+                };
+                match crate::file_ops::rename_exclusive(path, &aside) {
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => eprintln!("Could not move aside {}: {error}", path.display()),
+                    Ok(()) => {}
+                }
+                break;
             }
             T::default()
         }

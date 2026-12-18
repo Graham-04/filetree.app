@@ -97,8 +97,8 @@ pub(super) fn restore_move(from: &Path, to: &Path) -> Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         bail!("{} already exists", to.display());
     }
-    let item = Item::new(from.to_owned(), folder.to_owned());
-    transfer_to(&item, source, to.to_owned(), false, false)?.context("Move cancelled")?;
+    let item = Item::new(from.to_owned(), folder.to_owned(), Transfer::Move);
+    transfer_to(&item, source, to.to_owned(), false, false, None)?.context("Move cancelled")?;
     Ok(())
 }
 
@@ -108,6 +108,21 @@ fn move_item(from: &Path, to: &Path) -> Result<()> {
         bail!("{} already exists", to.display());
     }
     file_manager(Op::Move, from, to)
+}
+
+fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths remain alive for the synchronous call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically refuse to replace an existing name on the same volume.
+pub(super) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with_flags(from, to, libc::RENAME_EXCL)
 }
 
 /// Renames `path` within its folder and returns the new path. Refuses empty
@@ -122,14 +137,13 @@ pub(super) fn rename(path: &Path, name: &str) -> Result<PathBuf> {
     if target == path {
         return Ok(target);
     }
-    if let Ok(existing) = fs::symlink_metadata(&target) {
-        let current = fs::symlink_metadata(path)?;
-        let same = existing.dev() == current.dev() && existing.ino() == current.ino();
-        if !same {
+    // The test and rename must be one operation even with concurrent writers.
+    if let Err(error) = rename_exclusive(path, &target) {
+        if error.kind() == ErrorKind::AlreadyExists {
             bail!("“{name}” already exists");
         }
+        return Err(error).with_context(|| format!("Could not rename {}", path.display()));
     }
-    fs::rename(path, &target).with_context(|| format!("Could not rename {}", path.display()))?;
     Ok(target)
 }
 
@@ -186,10 +200,159 @@ pub(super) struct Placed {
     pub from: PathBuf,
     pub to: PathBuf,
     pub copied: bool,
+    pub replaced: Option<Trashed>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+pub(super) struct Conflict {
+    incoming: fs::Metadata,
+    existing: fs::Metadata,
+    destination: PathBuf,
+}
+
+impl Conflict {
+    pub fn description(&self, item: &Item) -> String {
+        fn describe(meta: &fs::Metadata, path: &Path, item: &Item) -> String {
+            let size = content_size(path, meta, None, || item.is_cancelled())
+                .map(crate::file_list::format_size)
+                .unwrap_or_else(|_| "Size unavailable".into());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(crate::file_list::local_date)
+                .map(|date| date.format("%b %-d, %Y, %-I:%M:%S %p").to_string())
+                .unwrap_or_else(|| "Date unavailable".into());
+            format!("{size} · {modified}")
+        }
+        let warning = if self.existing.is_dir() {
+            "Replace moves the entire existing folder to the Trash."
+        } else {
+            "Replace moves the existing item to the Trash."
+        };
+        format!(
+            "Destination: {}\n\nExisting: {}\nIncoming: {}\n\n{warning}",
+            item.folder.display(),
+            describe(&self.existing, &self.destination, item),
+            describe(&self.incoming, &item.source, item)
+        )
+    }
+}
+
+/// Duplicating in place always creates a copy. Never offer to replace the
+/// source itself through a different spelling of its parent.
+pub(super) fn conflict(item: &Item) -> Result<Option<Conflict>> {
+    let Some(name) = item.source.file_name() else {
+        return Ok(None);
+    };
+    if item.source.parent() == Some(&item.folder)
+        || item.source == item.folder
+        || item.is_cancelled()
+    {
+        return Ok(None);
+    }
+    let destination = item.folder.join(name);
+    let existing = match fs::symlink_metadata(&destination) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Could not check {}", destination.display()));
+        }
+    };
+    let incoming = fs::symlink_metadata(&item.source)?;
+    if (incoming.dev(), incoming.ino()) == (existing.dev(), existing.ino()) {
+        return Ok(None);
+    }
+    Ok(Some(Conflict {
+        incoming,
+        existing,
+        destination,
+    }))
+}
+
+/// Exchange the names atomically. Even on process termination the destination
+/// holds one complete item. Only trash the displaced item after publication.
+fn publish(
+    from: &Path,
+    to: &Path,
+    replacement: Option<&Conflict>,
+    mut stage: Option<&mut StagingDir>,
+) -> Result<Option<Trashed>> {
+    let Some(conflict) = replacement else {
+        move_item(from, to)?;
+        return Ok(None);
+    };
+    let incoming = fs::symlink_metadata(from)?;
+    anyhow::ensure!(
+        conflict.destination == to
+            && stamp(&fs::symlink_metadata(to)?) == stamp(&conflict.existing),
+        "The destination changed before it could be replaced"
+    );
+    rename_with_flags(from, to, libc::RENAME_SWAP)
+        .with_context(|| format!("Could not safely replace {}", to.display()))?;
+    if let Some(dir) = &mut stage {
+        dir.keep_contents = true;
+    }
+    // Swapping names changes ctime. Verify identity, size and mtime before
+    // touching either path again, especially across disconnects.
+    let unchanged = |path: &Path, before: &fs::Metadata| {
+        fs::symlink_metadata(path).is_ok_and(|now| {
+            now.dev() == before.dev()
+                && now.ino() == before.ino()
+                && now.len() == before.len()
+                && now.mtime() == before.mtime()
+                && now.mtime_nsec() == before.mtime_nsec()
+        })
+    };
+    let verify = || unchanged(from, &conflict.existing) && unchanged(to, &incoming);
+    let review = || {
+        TransferReview(format!(
+            "Replacement needs review. Check {} and {} before retrying",
+            to.display(),
+            from.display()
+        ))
+    };
+    if !verify() {
+        return Err(anyhow::Error::msg(review()));
+    }
+    match trash_one(from) {
+        Ok(in_trash) => Ok(Some(Trashed {
+            original: to.to_owned(),
+            in_trash,
+        })),
+        Err(error) => {
+            if !verify() || rename_with_flags(from, to, libc::RENAME_SWAP).is_err() {
+                return Err(error.context(review()));
+            }
+            if let Some(dir) = stage {
+                dir.keep_contents = false;
+            }
+            Err(error.context(
+                "Could not move the previous item to the Trash. The replacement was rolled back",
+            ))
+        }
+    }
+}
+
+/// Retrying a published transfer could create a duplicate or remove a changed item.
+#[derive(Debug)]
+pub(super) struct TransferReview(String);
+impl std::fmt::Display for TransferReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Transfers one selected item to a free name, reporting progress for its contents.
-pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
+pub(super) fn transfer(
+    item: &Item,
+    decision: Option<(Conflict, Choice)>,
+) -> Result<Option<Placed>> {
     if item.is_cancelled() {
         return Ok(None);
     }
@@ -208,7 +371,7 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
     let source =
         fs::symlink_metadata(path).with_context(|| format!("Could not find {}", path.display()))?;
     let same_volume = source.dev() == folder_device;
-    let copy = match mode {
+    let copy = match item.mode {
         Transfer::Drop => !same_volume,
         Transfer::Copy => true,
         Transfer::Move => false,
@@ -222,8 +385,37 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
     {
         bail!("Cannot put {} inside itself", path.display());
     }
-    let target = free_name(folder, name, in_place);
-    transfer_to(item, source, target, copy, same_volume)
+    let (target, replacement) = match decision {
+        Some((_, Choice::Skip)) => return Ok(None),
+        Some((_, Choice::KeepBoth)) => (free_name(folder, name, false), None),
+        Some((conflict, Choice::Replace)) => {
+            let target = folder.join(name);
+            anyhow::ensure!(
+                stamp(&source) == stamp(&conflict.incoming),
+                "The incoming item changed before replacement"
+            );
+            if conflict.existing.is_dir() {
+                let existing = fs::canonicalize(&target)?;
+                anyhow::ensure!(
+                    !fs::canonicalize(path)?.starts_with(&existing)
+                        && !fs::canonicalize(path.parent().context("Missing source folder")?)?
+                            .starts_with(&existing),
+                    "Cannot replace a folder containing the source"
+                );
+            }
+            (target, Some(conflict))
+        }
+        None if in_place => (free_name(folder, name, true), None),
+        None => (folder.join(name), None),
+    };
+    transfer_to(
+        item,
+        source,
+        target,
+        copy,
+        same_volume,
+        replacement.as_ref(),
+    )
 }
 
 fn transfer_to(
@@ -232,16 +424,18 @@ fn transfer_to(
     target: PathBuf,
     copy: bool,
     same_volume: bool,
+    replacement: Option<&Conflict>,
 ) -> Result<Option<Placed>> {
     let path = item.source.as_path();
     if !item.advance(Status::Preparing { copy }) {
         return Ok(None);
     }
+    let replaced;
     if !copy && same_volume {
         if !item.advance(Status::Finalizing) {
             return Ok(None);
         }
-        move_item(path, &target)?;
+        replaced = publish(path, &target, replacement, None)?;
     } else {
         let mut snapshot = (!copy).then(HashMap::new);
         let size = content_size(path, &source, snapshot.as_mut(), || item.is_cancelled());
@@ -253,16 +447,21 @@ fn transfer_to(
         if !item.advance(Status::Transferring { copy, total }) {
             return Ok(None);
         }
+        let mut stage = StagingDir::new(&item.folder)?;
+        let staged = stage
+            .path
+            .join(target.file_name().context("The destination has no name")?);
         if source.is_dir() || source.is_file() {
-            if !copy_with_progress(item, &target, same_volume)? {
+            if !copy_with_progress(item, &staged, same_volume)? {
                 return Ok(None);
             }
         } else {
-            if !item.advance(Status::Finalizing) {
-                return Ok(None);
-            }
-            file_manager(Op::Copy, path, &target)?;
+            file_manager(Op::Copy, path, &staged)?;
         }
+        if !item.advance(Status::Finalizing) {
+            return Ok(None);
+        }
+        replaced = publish(&staged, &target, replacement, Some(&mut stage))?;
         if !copy {
             // Validate every descendant, including entries added after their
             // parent was copied. Keep the published copy on any failure.
@@ -284,13 +483,16 @@ fn transfer_to(
                 trash_one(path)?;
                 Ok(())
             };
-            remove().context("The copy finished, but the original could not be moved to Trash")?;
+            remove().context(TransferReview(
+                "The copy finished, but the original could not be moved to Trash".into(),
+            ))?;
         }
     }
     Ok(Some(Placed {
         from: path.to_path_buf(),
         to: target,
         copied: copy,
+        replaced,
     }))
 }
 
@@ -355,7 +557,10 @@ pub(super) fn item_size(path: &Path, metadata: &fs::Metadata) -> io::Result<u64>
 }
 
 /// Keeps an incomplete output outside its final name, on the same volume.
-struct StagingDir(PathBuf);
+struct StagingDir {
+    path: PathBuf,
+    keep_contents: bool,
+}
 
 impl StagingDir {
     fn new(folder: &Path) -> Result<Self> {
@@ -370,16 +575,24 @@ impl StagingDir {
         }
         // SAFETY: mkdtemp returned the modified template, still valid here.
         let name = unsafe { CStr::from_ptr(stage) }.to_bytes();
-        Ok(Self(PathBuf::from(OsStr::from_bytes(name))))
+        Ok(Self {
+            path: PathBuf::from(OsStr::from_bytes(name)),
+            keep_contents: false,
+        })
     }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
+        let result = if self.keep_contents {
+            fs::remove_dir(&self.path)
+        } else {
+            fs::remove_dir_all(&self.path)
+        };
+        if let Err(error) = result {
             eprintln!(
                 "Could not remove temporary folder {}: {error}",
-                self.0.display()
+                self.path.display()
             );
         }
     }
@@ -427,7 +640,7 @@ pub(super) fn compress(paths: &[PathBuf]) -> Result<PathBuf> {
         );
     }
     let stage = StagingDir::new(folder)?;
-    let staged = stage.0.join("archive.zip");
+    let staged = stage.path.join("archive.zip");
     let mut command;
     if sources.len() == 1 && !fs::symlink_metadata(first)?.is_symlink() {
         command = Command::new("/usr/bin/ditto");
@@ -573,7 +786,7 @@ pub(super) fn convert_image(path: &Path, format: ImageFormat) -> Result<PathBuf>
     let target = free_name(folder, &name, false);
     let stage = StagingDir::new(folder)?;
     let staged = stage
-        .0
+        .path
         .join(Path::new("converted").with_extension(format.extension()));
     let output = Command::new("/usr/bin/sips")
         .arg("-s")
@@ -612,7 +825,7 @@ pub(super) fn make_alias(path: &Path) -> Result<PathBuf> {
     name.push(" alias.alias");
     let target = free_name(folder, &name, false);
     let stage = StagingDir::new(folder)?;
-    let staged = stage.0.join("bookmark.alias");
+    let staged = stage.path.join("bookmark.alias");
     // SAFETY: Foundation owns the temporary objects until the pool drains.
     unsafe {
         const SUITABLE_FOR_BOOKMARK_FILE: usize = 1 << 10;
@@ -639,12 +852,11 @@ pub(super) fn make_alias(path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Stages a copy beside the target. Returns false if cancelled before publishing.
-fn copy_with_progress(item: &Item, target: &Path, same_volume: bool) -> Result<bool> {
-    let stage = StagingDir::new(&item.folder)?;
-    let staged = stage
-        .0
-        .join(target.file_name().context("The destination has no name")?);
+/// Writes to a temporary path. The caller owns publication and cleanup.
+fn copy_with_progress(item: &Item, staged: &Path, same_volume: bool) -> Result<bool> {
+    if item.is_cancelled() {
+        return Ok(false);
+    }
     let source = CString::new(item.source.as_os_str().as_bytes())?;
     let destination = CString::new(staged.as_os_str().as_bytes())?;
     let mut context = CopyProgress {
@@ -696,12 +908,6 @@ fn copy_with_progress(item: &Item, target: &Path, same_volume: bool) -> Result<b
             return Err(error).with_context(|| format!("Could not copy {}", item.name()));
         }
     }
-    // Publishing and removing a cross-volume move's source are one commit
-    // phase for cancellation. The state change arbitrates the race with Cancel.
-    if !item.advance(Status::Finalizing) {
-        return Ok(false);
-    }
-    move_item(&staged, target)?;
     Ok(true)
 }
 
@@ -889,6 +1095,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simultaneous_renames_preserve_both_files() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let a = scratch.path.join("left");
+        let b = scratch.path.join("right");
+        let start = std::sync::Barrier::new(2);
+        for _ in 0..100 {
+            fs::write(&a, "a").unwrap();
+            fs::write(&b, "b").unwrap();
+            let (left, right) = std::thread::scope(|scope| {
+                let left = scope.spawn(|| {
+                    start.wait();
+                    rename(&a, "result")
+                });
+                start.wait();
+                let right = rename(&b, "result");
+                (left.join().unwrap(), right)
+            });
+            let (result, expected, original, other) = match (left, right) {
+                (Ok(path), Err(_)) => (path, "a", &b, "b"),
+                (Err(_), Ok(path)) => (path, "b", &a, "a"),
+                pair => panic!("expected exactly one successful rename: {pair:?}"),
+            };
+            assert_eq!(fs::read_to_string(&result).unwrap(), expected);
+            assert_eq!(fs::read_to_string(original).unwrap(), other);
+            fs::remove_file(result).unwrap();
+        }
+    }
+
+    #[test]
+    fn case_only_rename_changes_the_name_on_disk() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path.join("file.txt");
+        fs::write(&path, "a").unwrap();
+        let renamed = rename(&path, "File.txt").unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "a");
+        let entry = fs::read_dir(&scratch.path)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.file_name(), "File.txt");
+    }
+
+    #[test]
+    fn copy_replacement_preserves_both_versions_and_cleans_up() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let folder = scratch.path.join("destination");
+        fs::create_dir(&folder).unwrap();
+        let name = format!("filetree-copy-{}.txt", std::process::id());
+        let source = scratch.path.join(&name);
+        let target = folder.join(&name);
+        fs::write(&source, "new").unwrap();
+        fs::write(&target, "previous").unwrap();
+        let item = Item::new(source.clone(), folder.clone(), Transfer::Copy);
+        let decision = (conflict(&item).unwrap().unwrap(), Choice::Replace);
+        let placed = transfer(&item, Some(decision)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::rename(&target, scratch.path.join("saved")).unwrap();
+        put_back(&placed.replaced.unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "previous");
+    }
+
+    #[test]
+    fn invalid_settings_are_preserved_across_repeated_loads() {
+        use crate::storage::{self, UserSettings};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.path.join("settings.json");
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            storage::load::<UserSettings>(&path),
+            UserSettings::default()
+        );
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            storage::load::<UserSettings>(&path),
+            UserSettings::default()
+        );
+        let settings = UserSettings {
+            mute_sounds: true,
+            ..Default::default()
+        };
+        storage::save(&path, &settings).unwrap();
+        assert_eq!(storage::load::<UserSettings>(&path), settings);
+        assert_eq!(fs::read(path.with_extension("invalid.json")).unwrap(), b"{");
+        assert_eq!(
+            fs::read(path.with_extension("invalid-2.json")).unwrap(),
+            [0xff]
+        );
+    }
+
+    #[test]
+    fn path_suggestions_prioritize_exact_then_prefix_then_substring() {
+        use crate::path_completion::{completions, read_children};
+        use std::sync::atomic::AtomicBool;
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let home = &scratch.path;
+        for name in ["arch", "archive", "march", ".arch", "archer"] {
+            fs::write(home.join(name), "").unwrap();
+        }
+        for n in 0..20 {
+            fs::write(home.join(format!("other-{n}")), "").unwrap();
+        }
+        let children = read_children(home, &AtomicBool::new(false));
+        let labels = |query, hidden| {
+            completions(query, home, &children, hidden)
+                .into_iter()
+                .map(|row| row.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels("~/arch", false),
+            ["~/arch", "~/archer", "~/archive", "~/march"]
+        );
+        assert_eq!(labels("~/.ar", false), ["~/.arch"]);
+        assert_eq!(labels("~/ARCH", true).len(), 5);
+        assert_eq!(labels("~/", false).len(), 8);
+        assert!(read_children(home, &AtomicBool::new(true)).is_empty());
+    }
+
+    #[test]
     fn converts_a_copy_beside_the_original_without_overwriting() {
         // A 1×1 PNG.
         const PNG: &[u8] = &[
@@ -899,8 +1227,8 @@ mod tests {
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let source = scratch.0.join("Photo.PNG");
-        let taken = scratch.0.join("Photo.jpg");
+        let source = scratch.path.join("Photo.PNG");
+        let taken = scratch.path.join("Photo.jpg");
         fs::write(&source, PNG).unwrap();
         fs::write(&taken, "keep this").unwrap();
 
@@ -910,7 +1238,7 @@ mod tests {
 
         let converted = convert_image(&source, ImageFormat::Jpeg).unwrap();
 
-        assert_eq!(converted, scratch.0.join("Photo 2.jpg"));
+        assert_eq!(converted, scratch.path.join("Photo 2.jpg"));
         assert!(
             fs::read(&converted)
                 .unwrap()
@@ -919,20 +1247,20 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), PNG);
         assert_eq!(fs::read_to_string(&taken).unwrap(), "keep this");
         assert!(convert_image(&taken, ImageFormat::Png).is_err());
-        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&scratch.path).unwrap().count(), 3);
     }
 
     #[test]
     fn new_file_skips_taken_names_without_overwriting_them() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let existing = scratch.0.join("untitled");
-        let existing_folder = scratch.0.join("untitled 2");
+        let existing = scratch.path.join("untitled");
+        let existing_folder = scratch.path.join("untitled 2");
         fs::write(&existing, "keep this").unwrap();
         fs::create_dir(&existing_folder).unwrap();
 
-        let created = NewItem::File.create(&scratch.0).unwrap();
+        let created = NewItem::File.create(&scratch.path).unwrap();
 
-        assert_eq!(created, scratch.0.join("untitled 3"));
+        assert_eq!(created, scratch.path.join("untitled 3"));
         assert!(fs::read(created).unwrap().is_empty());
         assert_eq!(fs::read_to_string(existing).unwrap(), "keep this");
         assert!(existing_folder.is_dir());
@@ -941,7 +1269,7 @@ mod tests {
     #[test]
     fn reads_finder_tags_and_keeps_custom_colors_through_edits() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let path = scratch.0.join("Tagged.txt");
+        let path = scratch.path.join("Tagged.txt");
         fs::write(&path, "fixture").unwrap();
         let paths = std::slice::from_ref(&path);
         assert!(crate::file_tags::read(&path).unwrap().is_empty());
@@ -990,8 +1318,8 @@ mod tests {
     #[test]
     fn trash_reports_the_failed_path_and_leaves_later_items_alone() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let missing = scratch.0.join("missing");
-        let later = scratch.0.join("later");
+        let missing = scratch.path.join("missing");
+        let later = scratch.path.join("later");
         fs::write(&later, "untouched").unwrap();
         let (removed, error) = trash(&[missing.clone(), later.clone()]);
         assert!(removed.is_empty());
@@ -1003,10 +1331,10 @@ mod tests {
     fn partial_undo_reports_the_conflict_and_redoes_only_the_success() {
         use crate::undo::{Change, Step};
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let before = scratch.0.join("before");
-        let after = scratch.0.join("after");
-        let occupied = scratch.0.join("occupied");
-        let other = scratch.0.join("other");
+        let before = scratch.path.join("before");
+        let after = scratch.path.join("after");
+        let occupied = scratch.path.join("occupied");
+        let other = scratch.path.join("other");
         fs::write(&after, "first").unwrap();
         fs::write(&other, "second").unwrap();
         let change = Change::new(vec![
@@ -1039,15 +1367,15 @@ mod tests {
     fn undo_refuses_a_replacement_at_the_same_path() {
         use crate::undo::{Change, Step};
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let current = scratch.0.join("current");
-        let original = scratch.0.join("original");
+        let current = scratch.path.join("current");
+        let original = scratch.path.join("original");
         fs::write(&current, "original contents").unwrap();
         let change = Change::new(vec![Step::Moved {
             from: original.clone(),
             to: current.clone(),
         }])
         .unwrap();
-        fs::rename(&current, scratch.0.join("elsewhere")).unwrap();
+        fs::rename(&current, scratch.path.join("elsewhere")).unwrap();
         fs::write(&current, "different file").unwrap();
         let (inverse, error) = change.revert();
         assert!(error.is_some() && inverse.is_none());
@@ -1059,10 +1387,10 @@ mod tests {
     fn disconnect_forgets_both_ends_of_a_move_but_keeps_unrelated_undo() {
         use crate::undo::{Change, Step, UndoHistory};
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let volume = scratch.0.join("Drive");
+        let volume = scratch.path.join("Drive");
         fs::create_dir(&volume).unwrap();
-        let local = scratch.0.join("local");
-        let moved = scratch.0.join("moved");
+        let local = scratch.path.join("local");
+        let moved = scratch.path.join("moved");
         fs::write(&local, "").unwrap();
         fs::write(&moved, "").unwrap();
         let mut history = UndoHistory::default();
@@ -1088,15 +1416,15 @@ mod tests {
     #[test]
     fn changing_nested_contents_invalidates_a_move() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let dir = scratch.0.join("folder");
+        let dir = scratch.path.join("folder");
         fs::create_dir(&dir).unwrap();
         let child = dir.join("file");
         fs::write(&child, "before").unwrap();
         let snapshot = || {
             let mut tree = HashMap::new();
             content_size(
-                &scratch.0,
-                &fs::metadata(&scratch.0).unwrap(),
+                &scratch.path,
+                &fs::metadata(&scratch.path).unwrap(),
                 Some(&mut tree),
                 || false,
             )
@@ -1110,39 +1438,127 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_transfers_keep_the_source_and_remove_staging() {
+    fn conflict_choices_preserve_the_original_until_a_verified_replace() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let source = scratch.0.join("Example");
-        let folder = scratch.0.join("Destination");
-        fs::create_dir(&source).unwrap();
+        let folder = scratch.path.join("destination");
         fs::create_dir(&folder).unwrap();
-        fs::write(source.join("Contents.txt"), "keep this").unwrap();
-        let target = folder.join("Example");
-
-        let queued = Item::new(source.clone(), folder.clone());
-        queued.cancel();
-        assert!(transfer(&queued, Transfer::Move).unwrap().is_none());
-
-        let copying = Item::new(source.clone(), folder.clone());
-        copying.advance(Status::Transferring {
-            copy: false,
-            total: None,
-        });
-        copying.cancel();
-        assert!(!copy_with_progress(&copying, &target, false).unwrap());
-        assert_eq!(
-            fs::read_to_string(source.join("Contents.txt")).unwrap(),
-            "keep this"
+        let path = scratch.path.join("sample.txt");
+        let existing = folder.join("sample.txt");
+        fs::write(&path, "incoming").unwrap();
+        fs::write(&existing, "old").unwrap();
+        let item = Item::new(path.clone(), folder.clone(), Transfer::Copy);
+        let collision = || conflict(&item).unwrap().unwrap();
+        let detail = collision().description(&item);
+        assert!(detail.contains("8 B") && detail.contains("3 B"));
+        assert!(
+            transfer(&item, Some((collision(), Choice::Skip)))
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        let both = transfer(&item, Some((collision(), Choice::KeepBoth)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&both.to).unwrap(), "incoming");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old");
+        let decision = (collision(), Choice::Replace);
+        fs::write(&existing, "changed while deciding").unwrap();
+        assert!(transfer(&item, Some(decision)).is_err());
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "changed while deciding"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "incoming");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn replacing_a_file_by_moving_can_be_undone() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let folder = scratch.path.join("destination");
+        fs::create_dir(&folder).unwrap();
+        let name = format!("filetree-test-{}.txt", std::process::id());
+        let source = scratch.path.join(&name);
+        let target = folder.join(&name);
+        fs::write(&source, "new").unwrap();
+        fs::write(&target, "previous").unwrap();
+        let item = Item::new(source.clone(), folder, Transfer::Move);
+        let decision = (conflict(&item).unwrap().unwrap(), Choice::Replace);
+        let placed = transfer(&item, Some(decision)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!source.exists());
+        let undo = crate::undo::Change::transferred(vec![placed]).unwrap();
+        let (_, error) = undo.revert();
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
+    }
+
+    #[test]
+    fn retry_moves_only_the_failed_item_and_leaves_cancelled_files_alone() {
+        use crate::transfers::{self, Transfers};
+        use futures::FutureExt;
+        use std::sync::Arc;
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let folder = scratch.path.join("destination");
+        fs::create_dir(&folder).unwrap();
+        let missing = scratch.path.join("missing");
+        let good = scratch.path.join("good");
+        let cancelled = scratch.path.join("cancelled");
+        fs::write(&good, "ready").unwrap();
+        fs::write(&cancelled, "untouched").unwrap();
+        let items: Vec<_> = [&missing, &good, &cancelled]
+            .into_iter()
+            .map(|path| Arc::new(Item::new(path.clone(), folder.clone(), Transfer::Move)))
+            .collect();
+        let mut panel = Transfers::default();
+        let batch = panel.start(items.clone());
+        items[2].cancel();
+        let change = transfers::run(items).now_or_never().unwrap().unwrap();
+        assert_eq!(change.steps().count(), 1);
+        panel.finish(batch);
+        assert_eq!(fs::read_to_string(folder.join("good")).unwrap(), "ready");
+        fs::write(&missing, "recovered").unwrap();
+        let failed = panel.take_failed();
+        assert_eq!(failed.len(), 1);
+        transfers::run(failed).now_or_never().unwrap().unwrap();
+        assert!(!missing.exists());
+        assert_eq!(fs::read_to_string(cancelled).unwrap(), "untouched");
+        assert_eq!(
+            fs::read_to_string(folder.join("missing")).unwrap(),
+            "recovered"
+        );
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn search_distinguishes_a_full_page_from_more_matches() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let root = scratch.path.join("search");
+        fs::create_dir(&root).unwrap();
+        for name in ["pattern-a.txt", "pattern-b.txt", "pattern-c.txt"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        let index = crate::search_index::FolderIndex::build(
+            &root,
+            &scratch.path,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let exact = index.search("pattern limit:3").unwrap();
+        assert_eq!(exact.paths.len(), 3);
+        assert!(!exact.truncated);
+        let limited = index.search("pattern limit:2").unwrap();
+        assert_eq!(limited.paths.len(), 2);
+        assert!(limited.truncated);
     }
 
     #[test]
     fn archives_multiple_items_without_replacing_an_existing_archive() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let first = scratch.0.join("first.txt");
-        let second = scratch.0.join("second.txt");
-        let existing = scratch.0.join("Archive.zip");
+        let first = scratch.path.join("first.txt");
+        let second = scratch.path.join("second.txt");
+        let existing = scratch.path.join("Archive.zip");
         fs::write(&first, "first input").unwrap();
         fs::write(&second, "second input").unwrap();
         fs::write(&existing, "keep this").unwrap();
@@ -1164,7 +1580,7 @@ mod tests {
     #[test]
     fn makes_finder_alias_that_resolves_to_the_original() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let source = scratch.0.join("Example.txt");
+        let source = scratch.path.join("Example.txt");
         fs::write(&source, "hello").unwrap();
         let alias = make_alias(&source).unwrap();
         assert_ne!(alias, source);
@@ -1187,7 +1603,9 @@ mod tests {
     #[test]
     fn finds_installed_workflows_that_accept_the_selection_type() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
-        let workflow = scratch.0.join("Library/Services/Example.workflow/Contents");
+        let workflow = scratch
+            .path
+            .join("Library/Services/Example.workflow/Contents");
         fs::create_dir_all(&workflow).unwrap();
         fs::write(workflow.join("Info.plist"), r#"
 <plist version="1.0"><dict><key>NSServices</key><array><dict>
@@ -1195,22 +1613,22 @@ mod tests {
 <key>NSSendFileTypes</key><array><string>public.text</string></array>
 <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
 </dict></array></dict></plist>"#).unwrap();
-        let text_file = scratch.0.join("example.txt");
+        let text_file = scratch.path.join("example.txt");
         fs::write(&text_file, "fixture").unwrap();
-        let text_actions = crate::native_file_menu::workflows(&scratch.0, &[text_file]);
+        let text_actions = crate::native_file_menu::workflows(&scratch.path, &[text_file]);
         assert!(
             text_actions
                 .iter()
-                .any(|action| action.path.starts_with(&scratch.0))
+                .any(|action| action.path.starts_with(&scratch.path))
         );
 
-        let selected_folder = scratch.0.join("Folder");
+        let selected_folder = scratch.path.join("Folder");
         fs::create_dir(&selected_folder).unwrap();
-        let folder_actions = crate::native_file_menu::workflows(&scratch.0, &[selected_folder]);
+        let folder_actions = crate::native_file_menu::workflows(&scratch.path, &[selected_folder]);
         assert!(
             !folder_actions
                 .iter()
-                .any(|action| action.path.starts_with(&scratch.0))
+                .any(|action| action.path.starts_with(&scratch.path))
         );
     }
 
@@ -1218,7 +1636,7 @@ mod tests {
     fn finds_file_input_services_from_app_manifests() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
         let app = scratch
-            .0
+            .path
             .join("Applications/Utilities/Example.app/Contents");
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("Info.plist"), r#"
@@ -1229,7 +1647,7 @@ mod tests {
 <key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array></dict>
 </array></dict></plist>"#).unwrap();
         let services =
-            crate::native_file_menu::services(&scratch.0, std::slice::from_ref(&scratch.0));
+            crate::native_file_menu::services(&scratch.path, std::slice::from_ref(&scratch.path));
         assert!(
             services
                 .iter()

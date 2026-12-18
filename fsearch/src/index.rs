@@ -22,7 +22,16 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"FSIDX014";
+const MAGIC: &[u8; 8] = b"FSIDX015";
+
+// Check the header and all sections before using any mapped counts or offsets.
+// The last four bytes of the reserved header hold the checksum.
+fn checksum(header: &[u8], body: &[u8]) -> [u8; 4] {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&header[..HDR - 4]);
+    crc.update(body);
+    crc.finalize().to_le_bytes()
+}
 
 #[derive(Clone, Copy)]
 enum Sec {
@@ -884,9 +893,23 @@ impl Index {
         let f = fields::<15>(&map, MAGIC)?.map(|v| v as usize);
         let [n, d, u, names_len, event_id, synced_at, blocks, name_shift, ..] = f;
         let run_words: [usize; 7] = f[8..].try_into().unwrap();
+        // The writer uses u32 entry IDs and at most 32 names per group.
+        // Bound all inputs before calculating the section sizes on 64-bit macOS.
+        if n == 0
+            || n > u32::MAX as usize
+            || d == 0
+            || d > n
+            || u > n
+            || name_shift > 5
+            || blocks > n + 1
+            || names_len > map.len()
+            || run_words.iter().any(|&len| len > map.len() / 8)
+        {
+            return None;
+        }
         let (off, total) = layout(&section_lens(n, d, u, names_len, blocks, name_shift, run_words));
         let words = u.div_ceil(64);
-        if map.len() < total {
+        if map.len() != total {
             return None;
         }
         Some(Index {
@@ -922,6 +945,8 @@ impl Index {
         // The header with the current event id (the rest as built).
         let mut h = self.map[..HDR].to_vec();
         h[8 + 4 * 8..][..16].copy_from_slice(&[self.event_id.to_le_bytes(), (self.synced_at as u64).to_le_bytes()].concat());
+        let crc = checksum(&h, &self.map[HDR..]);
+        h[HDR - 4..].copy_from_slice(&crc);
         f.write_all(&h)?;
         f.write_all(&self.map[HDR..])?;
         f.sync_data()?;
@@ -938,7 +963,13 @@ impl Index {
 
     pub fn load(path: &Path) -> Option<Index> {
         let f = std::fs::File::open(path).ok()?;
-        Index::from_map(unsafe { Mmap::map(&f) }.ok()?)
+        // SAFETY: index saves replace files atomically and never modify live mappings.
+        let map = unsafe { Mmap::map(&f) }.ok()?;
+        let header = map.get(..HDR)?;
+        if &header[..8] != MAGIC || header[HDR - 4..] != checksum(header, &map[HDR..]) {
+            return None;
+        }
+        Index::from_map(map)
     }
 
     pub fn bytes(&self) -> usize {
@@ -1379,6 +1410,28 @@ fn prior_adjust(name: &[u8], depth: u8) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::RawEnt;
+
+    #[test]
+    fn damaged_cache_is_rejected_before_search() {
+        let path = std::env::temp_dir().join(format!("filetree-index-{}.bin", std::process::id()));
+        let listing =
+            Listing { id: 0, names: b"file".to_vec(), ents: vec![RawEnt { name_off: 0, name_len: 4, kind: 0, size: 3, mtime: 0, child: NONE }] };
+        let index = Index::build(vec![listing], 42, 10, b"/h");
+        index.save(&path).unwrap();
+        assert_eq!(Index::load(&path).unwrap().event_id, 42);
+        let bytes = std::fs::read(&path).unwrap();
+        for offset in [8, 64, HDR, bytes.len() - 1] {
+            let mut broken = bytes.clone();
+            broken[offset] ^= 0x80;
+            std::fs::write(&path, broken).unwrap();
+            assert!(Index::load(&path).is_none());
+        }
+        std::fs::write(&path, &bytes[..HDR - 1]).unwrap();
+        assert!(Index::load(&path).is_none());
+        index.save(&path).unwrap();
+        assert!(Index::load(&path).is_some());
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// A path 300 folders deep keeps its top folders.
     #[test]

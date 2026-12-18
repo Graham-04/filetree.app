@@ -379,12 +379,27 @@ pub(super) fn without_hidden(entries: Rc<[FileEntry]>, in_search: bool) -> Rc<[F
         .collect()
 }
 
+/// Untrusted file dates may exceed Chrono's range. Round down to a
+/// whole second, including before the Unix epoch.
+pub(super) fn local_date(time: SystemTime) -> Option<DateTime<Local>> {
+    let seconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(delta) => i64::try_from(delta.as_secs()).ok()?,
+        Err(error) => {
+            let delta = error.duration();
+            -i64::try_from(delta.as_secs()).ok()? - i64::from(delta.subsec_nanos() != 0)
+        }
+    };
+    let utc = DateTime::from_timestamp(seconds, 0)?;
+    let local = utc.with_timezone(&Local);
+    utc.naive_utc().checked_add_offset(*local.offset())?;
+    Some(local)
+}
+
 /// Local-time modification label, using Today and Yesterday for recent dates.
 fn modified_label(modified: Option<SystemTime>, today: chrono::NaiveDate) -> SharedString {
-    let Some(time) = modified else {
+    let Some(date) = modified.and_then(local_date) else {
         return "—".into();
     };
-    let date: DateTime<Local> = time.into();
     let format = if date.date_naive() == today {
         "Today, %-I:%M %p"
     } else if today.pred_opt() == Some(date.date_naive()) {
@@ -572,6 +587,8 @@ pub(super) struct FileList {
     focus: FocusHandle,
     selected: Selection,
     anchor: Option<usize>,
+    searching: bool,
+    search_limit: Option<usize>,
     reveal_scroll: bool,
     drag: Option<Drag>,
     /// Refreshed rows waiting for a gesture to end, and the empty-list message.
@@ -581,7 +598,9 @@ pub(super) struct FileList {
     press: Option<Press>,
     /// Paths in a native drag that has not ended yet.
     dragging_out: Option<Vec<PathBuf>>,
+    presented: bool,
     tile_motion: TileMotion,
+    view_fade: Option<ViewFade>,
 }
 
 /// A mouse press on a row, until it is released or becomes a drag.
@@ -614,13 +633,15 @@ impl DisplayedItem {
 
 impl FileList {
     pub(super) fn position(&self) -> Option<crate::history::Position> {
-        (self.loading.is_none() || !self.entries.is_empty()).then(|| crate::history::Position {
-            offset: Some(self.scroll.offset()),
-            selected: self.selected_paths(usize::MAX),
-            anchor: self
-                .anchor
-                .and_then(|row| self.order.get(row))
-                .map(|index| self.entries[*index].path.clone()),
+        (self.loading.is_none() || !self.entries.is_empty()).then(|| {
+            crate::history::Position::capture(
+                self.scroll.offset(),
+                self.selected_rows()
+                    .map(|row| self.entries[self.order[row]].path.as_path()),
+                self.anchor
+                    .and_then(|row| self.order.get(row))
+                    .map(|index| self.entries[*index].path.as_path()),
+            )
         })
     }
 
@@ -728,13 +749,17 @@ impl FileList {
             focus: cx.focus_handle(),
             selected: Selection::default(),
             anchor: None,
+            searching: false,
+            search_limit: None,
             reveal_scroll: false,
             drag: None,
             pending_entries: None,
             renaming: None,
             press: None,
             dragging_out: None,
+            presented: false,
             tile_motion: TileMotion::default(),
+            view_fade: None,
         }
     }
 
@@ -743,10 +768,34 @@ impl FileList {
         if self.view == view {
             return;
         }
-        self.remember_tiles();
+        // Fade the two layouts as units. Keep the outgoing scroll position
+        // until the fade finishes, including when the user reverses it.
+        let now = Instant::now();
+        let reversing = self
+            .view_fade
+            .take()
+            .filter(|fade| now - fade.start < VIEW_FADE);
+        let (incoming, start) = match reversing {
+            // The easing curve is symmetric, so mirroring the elapsed time
+            // preserves both opacities and only travels the remaining distance.
+            Some(fade) => (
+                fade.scroll,
+                now - VIEW_FADE.saturating_sub(now - fade.start),
+            ),
+            None => (UniformListScrollHandle::new(), now),
+        };
+        let previous = std::mem::replace(&mut self.virtual_scroll, incoming);
+        self.scroll = self.virtual_scroll.0.borrow().base_handle.clone();
+        if self.presented && !self.entries.is_empty() && !motion::reduced() {
+            self.view_fade = Some(ViewFade {
+                view: self.view,
+                scroll: previous,
+                start,
+            });
+        }
+        self.tile_motion = TileMotion::default();
         self.view = view;
         self.drag = None;
-        self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
@@ -754,21 +803,8 @@ impl FileList {
     fn columns(&self, window: &Window) -> usize {
         match self.view {
             View::List => 1,
-            View::Tiles => {
-                let inset = dp(INSET).to_pixels(window.rem_size());
-                let tile = dp(TILE_WIDTH).to_pixels(window.rem_size());
-                let width = self.scroll.bounds().size.width - inset * 2.;
-                ((f32::from(width) / f32::from(tile)).floor() as usize).max(1)
-            }
+            View::Tiles => Tiles::new(self.scroll.bounds().size.width, window).columns,
         }
-    }
-
-    /// A tile's width: the list's width shared evenly among `columns`, so
-    /// the grid fills it with no gap left at the right.
-    fn tile_width(&self, columns: usize, window: &Window) -> Pixels {
-        let inset = dp(INSET).to_pixels(window.rem_size());
-        let width = self.scroll.bounds().size.width - inset * 2.;
-        (width / columns as f32).max(dp(TILE_WIDTH).to_pixels(window.rem_size()))
     }
 
     /// The height of one line of rows or tiles.
@@ -780,13 +816,6 @@ impl FileList {
         .to_pixels(window.rem_size());
         // UniformList lays out each line as a root and repeats its rounded height.
         (height * window.scale_factor()).round() / window.scale_factor()
-    }
-
-    /// Shown centered in place of rows when the list is empty.
-    pub(super) fn set_message(&mut self, message: Option<String>, cx: &mut Context<Self>) {
-        self.message = message.map(|message| Message::Text(message.into()));
-        self.stop_loading();
-        cx.notify();
     }
 
     /// Shows why the folder could not be listed: a way into System Settings
@@ -857,12 +886,12 @@ impl FileList {
         if self.entries == entries {
             return false;
         }
+        // Keep the old listing alive just for this reconciliation. A full
+        // selection needs one borrowed key per file, not another copy of every path.
+        let previous = self.entries.clone();
         let selected: HashSet<_> = self
-            .order
-            .iter()
-            .enumerate()
-            .filter(|(row, _)| self.selected.contains(*row))
-            .map(|(_, entry)| self.entries[*entry].path.clone())
+            .selected_rows()
+            .map(|row| previous[self.order[row]].path.as_path())
             .collect();
         let anchor = self
             .anchor
@@ -882,7 +911,7 @@ impl FileList {
         let selected_entries: Vec<_> = self
             .entries
             .iter()
-            .map(|entry| selected.contains(&entry.path))
+            .map(|entry| selected.contains(entry.path.as_path()))
             .collect();
         self.selected = selection_in_order(&self.order, &selected_entries);
         self.anchor = anchor.and_then(|path| {
@@ -893,12 +922,34 @@ impl FileList {
         true
     }
 
+    pub(super) fn show_search_results(
+        &mut self,
+        entries: Rc<[FileEntry]>,
+        limit: Option<usize>,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if quiet {
+            self.reconcile_entries(entries, "No matching files", cx);
+        } else {
+            let empty = entries.is_empty();
+            self.set_entries(entries, cx);
+            if empty {
+                self.message = Some(Message::Text("No matching files".into()));
+            }
+        }
+        self.searching = true;
+        self.search_limit = limit;
+    }
+
     /// Folder rows arrive in modified order, searches in relevance order.
     pub(super) fn set_entries(&mut self, entries: Rc<[FileEntry]>, cx: &mut Context<Self>) {
         if self.view == View::Tiles && !Rc::ptr_eq(&self.entries, &entries) {
             self.remember_tiles();
         }
         self.message = None;
+        self.searching = false;
+        self.search_limit = None;
         self.details.clear();
         self.details_task = None;
         self.renaming = None;
@@ -1179,12 +1230,13 @@ impl FileList {
         cx.notify();
     }
 
-    /// The selected rows' paths, in display order, at most `limit`.
+    fn selected_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected.0.iter().flat_map(|range| range.clone())
+    }
+
+    /// The selected rows' paths, in display order, at most the requested limit.
     pub(super) fn selected_paths(&self, limit: usize) -> Vec<PathBuf> {
-        self.selected
-            .0
-            .iter()
-            .flat_map(|range| range.clone())
+        self.selected_rows()
             .take(limit)
             .map(|row| self.entries[self.order[row]].path.clone())
             .collect()
@@ -1386,7 +1438,7 @@ impl FileList {
             self.remember_tiles();
         }
         let mut new_index = vec![None; self.entries.len()];
-        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut entries = Vec::with_capacity(removed.iter().filter(|&&deleted| !deleted).count());
         for (index, entry) in self.entries.iter().enumerate() {
             if !removed[index] {
                 new_index[index] = Some(entries.len());
@@ -1531,10 +1583,7 @@ impl FileList {
                 self.press = None;
                 let paths = self.selected_paths(usize::MAX);
                 let directories = self
-                    .selected
-                    .0
-                    .iter()
-                    .flat_map(|range| range.clone())
+                    .selected_rows()
                     .map(|row| self.entries[self.order[row]].icon.is_dir);
                 if crate::drag_out::begin(window, paths.iter().zip(directories)) {
                     self.dragging_out = Some(paths);
@@ -1556,9 +1605,8 @@ impl FileList {
 
     fn update_drag(&mut self, mouse: Point<Pixels>, window: &Window) {
         let position = self.content_point(mouse);
-        let columns = self.columns(window);
-        let tile_width = self.tile_width(columns, window);
         let width = self.scroll.bounds().size.width;
+        let tiles = Tiles::new(width, window);
         let Some(drag) = &mut self.drag else {
             return;
         };
@@ -1590,8 +1638,8 @@ impl FileList {
             View::Tiles => intersecting_tiles(
                 drag.origin - point(inset, px(0.)),
                 position - point(inset, px(0.)),
-                size(tile_width, drag.row_height),
-                columns,
+                size(tiles.width, drag.row_height),
+                tiles.columns,
                 count,
             ),
         };
@@ -1755,26 +1803,13 @@ impl Render for FileList {
             .filter(|drag| drag.active)
             .map(|drag| (drag.origin, drag.current));
         let scroll = self.scroll.clone();
-        let columns = self.columns(window);
-        if self.reveal_scroll && (self.view == View::List || scroll.bounds().size.width > px(0.)) {
-            self.reveal_scroll = false;
-            if let Some(row) = self.anchor {
-                self.virtual_scroll
-                    .scroll_to_item(row / columns, gpui::ScrollStrategy::Top);
-            }
+        self.presented = true;
+        if self.view == View::List {
+            self.reveal_in_view(1);
+        } else {
+            self.animate_tiles(window);
         }
-        let lines = self.entries.len().div_ceil(columns);
-        self.animate_tiles(columns, window);
-        if self.view == View::Tiles {
-            // The grid is laid out from the width the last frame measured;
-            // if this frame measures another, lay it out again.
-            let width = self.scroll.bounds().size.width;
-            cx.on_next_frame(window, move |this, _, cx| {
-                if this.scroll.bounds().size.width != width {
-                    cx.notify();
-                }
-            });
-        }
+        let amount = self.view_opacity(window);
         div()
             .id("file-list")
             .relative()
@@ -1884,159 +1919,36 @@ impl Render for FileList {
                     this.end_drag(cx);
                 }),
             )
+            .when_some(self.view_fade.as_ref(), |pane, fade| {
+                pane.child(
+                    self.content(fade.view, fade.scroll.clone(), cx)
+                        .absolute()
+                        .inset_0()
+                        .opacity(1. - amount),
+                )
+            })
             .child(
-                div()
-                    .w_full()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .when(self.view == View::List, |column| {
-                        column
-                            .min_w(dp(160. + self.modified_width + self.size_width))
-                            .child(self.header(cx))
-                    })
-                    .child(
-                        uniform_list("files-scroll", lines, {
-                            let list = cx.entity();
-                            let numerals = ui::tabular_font();
-                            move |range, window, cx| {
-                                list.update(cx, |this, cx| {
-                                    this.load_details(
-                                        range.start * columns..range.end * columns,
-                                        cx,
-                                    )
-                                });
-                                let this = list.read(cx);
-                                if this.view == View::Tiles {
-                                    let tiles = Tiles {
-                                        columns,
-                                        width: this.tile_width(columns, window),
-                                        name_width: this.tile_width(columns, window)
-                                            - dp(TILE_NAME_MARGIN).to_pixels(window.rem_size()),
-                                    };
-                                    let mut names = window.text_system().line_wrapper(
-                                        window.text_style().font(),
-                                        dp(text_size::DETAIL).to_pixels(window.rem_size()),
-                                    );
-                                    return range
-                                        .map(|line| {
-                                            tile_line(this, &list, line, &tiles, &mut names)
-                                        })
-                                        .collect();
-                                }
-                                let today = Local::now().date_naive();
-                                range
-                                    .map(|index| {
-                                        let entry = &this.entries[this.order[index]];
-                                        let selected = this.is_selected(index);
-                                        let group_start = selected
-                                            && (index == 0 || !this.is_selected(index - 1));
-                                        let group_end = selected && !this.is_selected(index + 1);
-                                        // While dragged, the selection turns the sidebar's
-                                        // active gray so blue only marks where it will drop.
-                                        let carried = selected && this.dragging_out.is_some();
-                                        div()
-                                            .id(("file", index))
-                                            .on_any_mouse_down(
-                                                this.item_mouse_down(index, list.clone()),
-                                            )
-                                            .when(entry.drop_target && !carried, |row| {
-                                                let folder = entry.path.clone();
-                                                let list = list.clone();
-                                                row.drag_over::<ExternalPaths>(|row, _, _, _| {
-                                                    row.bg(rgb(0x1d4f7d))
-                                                })
-                                                .on_drop(move |paths: &ExternalPaths, _, cx| {
-                                                    let paths = paths.paths().to_vec();
-                                                    let into = Some(folder.clone());
-                                                    list.update(cx, |_, cx| {
-                                                        cx.emit(Request::Drop { paths, into })
-                                                    });
-                                                })
-                                            })
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .h(dp(row::HEIGHT))
-                                            .pl(dp(6.))
-                                            .when(!selected, |row| row.rounded(dp(radius::SM)))
-                                            .when(group_start, |row| row.rounded_t(dp(radius::SM)))
-                                            .when(group_end, |row| row.rounded_b(dp(radius::SM)))
-                                            .when(carried, |row| row.bg(rgb(0x303030)))
-                                            .when(selected && !carried, |row| {
-                                                row.bg(rgb(0x174b78)).text_color(rgb(0xffffff))
-                                            })
-                                            .when(!selected, |row| {
-                                                row.hover(|style| style.bg(rgb(0x1b2026)))
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(dp(0.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(dp(row::GAP))
-                                                    .child(native_icons::file_icon(
-                                                        this.icon(entry),
-                                                        row::ICON,
-                                                    ))
-                                                    .child(match &this.renaming {
-                                                        Some(renaming)
-                                                            if renaming.path == entry.path =>
-                                                        {
-                                                            rename_field(renaming)
-                                                                .flex_1()
-                                                                .min_w(dp(0.))
-                                                        }
-                                                        _ => list_name(
-                                                            entry,
-                                                            index,
-                                                            this.details
-                                                                .get(&entry.path)
-                                                                .map(|(tags, _)| tags.as_slice())
-                                                                .unwrap_or_default(),
-                                                        ),
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(dp(this.modified_width))
-                                                    .flex_shrink_0()
-                                                    .px(dp(8.))
-                                                    .text_ellipsis()
-                                                    .when(!selected, |cell| {
-                                                        cell.text_color(rgb(0xaaaaaa))
-                                                    })
-                                                    .child(modified_label(entry.modified, today)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(dp(this.size_width))
-                                                    .flex_shrink_0()
-                                                    .px(dp(8.))
-                                                    .font(numerals.clone())
-                                                    .text_right()
-                                                    .text_ellipsis()
-                                                    .when(!selected, |cell| {
-                                                        cell.text_color(rgb(0xaaaaaa))
-                                                    })
-                                                    .child(
-                                                        entry.bytes.map_or("—".into(), format_size),
-                                                    ),
-                                            )
-                                    })
-                                    .collect()
-                            }
-                        })
-                        .w_full()
-                        .flex_1()
-                        .min_h(dp(0.))
-                        .track_scroll(self.virtual_scroll.clone())
-                        .px(dp(14.))
-                        // Leave room for the background menu below the last item.
-                        .pb(dp(40.)),
-                    ),
+                self.content(self.view, self.virtual_scroll.clone(), cx)
+                    .when(self.view_fade.is_some(), |layer| {
+                        layer.occlude().opacity(amount)
+                    }),
             )
+            .when_some(self.search_limit, |view, limit| {
+                let count = if limit == 1000 {
+                    "1,000".to_owned()
+                } else {
+                    limit.to_string()
+                };
+                view.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(dp(16.))
+                        .py(dp(5.))
+                        .text_size(dp(text_size::DETAIL))
+                        .text_color(rgb(0xaaaaaa))
+                        .child(format!("Result limit reached ({count})")),
+                )
+            })
             .when_some(marquee, |view, (origin, end)| {
                 view.child(
                     canvas(
@@ -2126,7 +2038,7 @@ impl Render for FileList {
     }
 }
 
-fn list_name(entry: &FileEntry, index: usize, tags: &[Tag]) -> gpui::Div {
+fn list_name(entry: &FileEntry, searching: bool, index: usize, tags: &[Tag]) -> gpui::Div {
     let label = div().min_w_0().truncate().child(entry.name.clone());
     div()
         .flex_1()
@@ -2135,6 +2047,30 @@ fn list_name(entry: &FileEntry, index: usize, tags: &[Tag]) -> gpui::Div {
         .items_center()
         .gap(dp(6.))
         .child(label)
+        .when(searching, |row| {
+            let parent = entry.path.parent().unwrap_or(Path::new("/"));
+            let path = parent.display().to_string();
+            // Preserve the distinguishing end of deep paths in narrow panes.
+            let label = if path.chars().count() > 32
+                && let Some(base) = parent.parent().and_then(Path::parent)
+                && let Ok(tail) = parent.strip_prefix(base)
+            {
+                format!("…/{}", tail.display())
+            } else {
+                path.clone()
+            };
+            row.child(
+                div()
+                    .id(("result-folder", index))
+                    .min_w_0()
+                    .max_w(gpui::relative(0.5))
+                    .truncate()
+                    .text_size(dp(text_size::DETAIL))
+                    .text_color(rgb(0xaaaaaa))
+                    .tooltip(ui::tooltip(path))
+                    .child(label),
+            )
+        })
         .when(!tags.is_empty(), |name| {
             name.child(tag_indicators(tags, index))
         })
@@ -2243,6 +2179,14 @@ fn rename_field(renaming: &Renaming) -> gpui::Div {
         .child(renaming.editor.clone())
 }
 
+const VIEW_FADE: Duration = Duration::from_millis(150);
+
+struct ViewFade {
+    view: View,
+    scroll: UniformListScrollHandle,
+    start: Instant,
+}
+
 /// The grid's measurements for one frame.
 #[derive(Clone, Copy)]
 struct Tiles {
@@ -2252,9 +2196,23 @@ struct Tiles {
     name_width: Pixels,
 }
 
+impl Tiles {
+    fn new(width: Pixels, window: &Window) -> Self {
+        let rem = window.rem_size();
+        let available = width - dp(INSET).to_pixels(rem) * 2.;
+        let minimum = dp(TILE_WIDTH).to_pixels(rem);
+        let columns = ((f32::from(available) / f32::from(minimum)).floor() as usize).max(1);
+        let width = (available / columns as f32).max(minimum);
+        Self {
+            columns,
+            width,
+            name_width: width - dp(TILE_NAME_MARGIN).to_pixels(rem),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TileMotion {
-    presented: bool,
     viewport: Option<TileViewport>,
     previous: Option<TileSnapshot>,
     entering: HashMap<PathBuf, Presence>,
@@ -2290,7 +2248,7 @@ impl TileViewport {
 }
 
 struct TileSnapshot {
-    entries: Option<Rc<[FileEntry]>>,
+    entries: Rc<[FileEntry]>,
     visible: Vec<DepartingTile>,
     changed: Instant,
 }
@@ -2338,55 +2296,239 @@ impl DepartingTile {
 }
 
 impl FileList {
-    pub(super) fn hide_tile_motion(&mut self) {
+    pub(super) fn hide_motion(&mut self) {
+        self.presented = false;
         self.tile_motion = TileMotion::default();
+        self.view_fade = None;
+    }
+
+    fn reveal_in_view(&mut self, columns: usize) {
+        if self.reveal_scroll {
+            self.reveal_scroll = false;
+            if let Some(row) = self.anchor {
+                self.virtual_scroll
+                    .scroll_to_item(row / columns, gpui::ScrollStrategy::Top);
+            }
+        }
+    }
+
+    fn view_opacity(&mut self, window: &Window) -> f32 {
+        let Some(fade) = &self.view_fade else {
+            return 1.;
+        };
+        let elapsed = fade.start.elapsed();
+        if elapsed >= VIEW_FADE || motion::reduced() {
+            self.view_fade = None;
+            return 1.;
+        }
+        window.request_animation_frame();
+        ease_in_out(elapsed.as_secs_f32() / VIEW_FADE.as_secs_f32())
+    }
+
+    fn content(
+        &self,
+        view: View,
+        scroll: UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let list = cx.entity();
+        let active = view == self.view;
+        let layer = div().size_full().flex().flex_col().overflow_hidden();
+        if view == View::Tiles {
+            // Only prepaint knows the real pane width. A new tab has no
+            // previous scroll bounds, and resizing changes them every frame.
+            return layer.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let tiles = Tiles::new(bounds.size.width, window);
+                        if active {
+                            list.update(cx, |this, _| {
+                                this.reveal_in_view(tiles.columns);
+                                this.tile_motion.viewport = Some(TileViewport {
+                                    tiles,
+                                    inset: dp(INSET).to_pixels(window.rem_size()),
+                                    height: bounds.size.height,
+                                    line: this.line_height(window),
+                                });
+                            });
+                        }
+                        let lines = list.read(cx).entries.len().div_ceil(tiles.columns);
+                        let mut grid =
+                            uniform_list("tiles-scroll", lines, move |range, window, cx| {
+                                if active {
+                                    list.update(cx, |this, cx| {
+                                        this.load_details(
+                                            range.start * tiles.columns..range.end * tiles.columns,
+                                            cx,
+                                        )
+                                    });
+                                }
+                                let this = list.read(cx);
+                                let mut names = window.text_system().line_wrapper(
+                                    window.text_style().font(),
+                                    dp(text_size::DETAIL).to_pixels(window.rem_size()),
+                                );
+                                range
+                                    .map(|line| tile_line(this, &list, line, &tiles, &mut names))
+                                    .collect()
+                            })
+                            .size_full()
+                            .track_scroll(scroll)
+                            .px(dp(INSET))
+                            .pb(dp(40.))
+                            .into_any_element();
+                        grid.prepaint_as_root(
+                            bounds.origin,
+                            bounds.size.map(gpui::AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        grid
+                    },
+                    |_, mut grid, window, cx| grid.paint(window, cx),
+                )
+                .size_full(),
+            );
+        }
+        let numerals = ui::tabular_font();
+        layer
+            .min_w(dp(160. + self.modified_width + self.size_width))
+            .child(self.header(cx))
+            .child(
+                uniform_list("files-scroll", self.entries.len(), move |range, _, cx| {
+                    if active {
+                        list.update(cx, |this, cx| this.load_details(range.clone(), cx));
+                    }
+                    let this = list.read(cx);
+                    let today = Local::now().date_naive();
+                    range
+                        .map(|index| {
+                            let entry = &this.entries[this.order[index]];
+                            let selected = this.is_selected(index);
+                            let group_start =
+                                selected && (index == 0 || !this.is_selected(index - 1));
+                            let group_end = selected && !this.is_selected(index + 1);
+                            // While dragged, the selection turns the sidebar's
+                            // active gray so blue only marks where it will drop.
+                            let carried = selected && this.dragging_out.is_some();
+                            div()
+                                .id(("file", index))
+                                .on_any_mouse_down(this.item_mouse_down(index, list.clone()))
+                                .when(entry.drop_target && !carried, |row| {
+                                    let folder = entry.path.clone();
+                                    let list = list.clone();
+                                    row.drag_over::<ExternalPaths>(|row, _, _, _| {
+                                        row.bg(rgb(0x1d4f7d))
+                                    })
+                                    .on_drop(
+                                        move |paths: &ExternalPaths, _, cx| {
+                                            let paths = paths.paths().to_vec();
+                                            let into = Some(folder.clone());
+                                            list.update(cx, |_, cx| {
+                                                cx.emit(Request::Drop { paths, into })
+                                            });
+                                        },
+                                    )
+                                })
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .h(dp(row::HEIGHT))
+                                .pl(dp(6.))
+                                .when(!selected, |row| row.rounded(dp(radius::SM)))
+                                .when(group_start, |row| row.rounded_t(dp(radius::SM)))
+                                .when(group_end, |row| row.rounded_b(dp(radius::SM)))
+                                .when(carried, |row| row.bg(rgb(0x303030)))
+                                .when(selected && !carried, |row| {
+                                    row.bg(rgb(0x174b78)).text_color(rgb(0xffffff))
+                                })
+                                .when(!selected, |row| row.hover(|style| style.bg(rgb(0x1b2026))))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(dp(0.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(dp(row::GAP))
+                                        .child(native_icons::file_icon(this.icon(entry), row::ICON))
+                                        .child(match &this.renaming {
+                                            Some(renaming)
+                                                if active && renaming.path == entry.path =>
+                                            {
+                                                rename_field(renaming).flex_1().min_w(dp(0.))
+                                            }
+                                            _ => list_name(
+                                                entry,
+                                                this.searching,
+                                                index,
+                                                this.details
+                                                    .get(&entry.path)
+                                                    .map(|(tags, _)| tags.as_slice())
+                                                    .unwrap_or_default(),
+                                            ),
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(dp(this.modified_width))
+                                        .flex_shrink_0()
+                                        .px(dp(8.))
+                                        .text_ellipsis()
+                                        .when(!selected, |cell| cell.text_color(rgb(0xaaaaaa)))
+                                        .child(modified_label(entry.modified, today)),
+                                )
+                                .child(
+                                    div()
+                                        .w(dp(this.size_width))
+                                        .flex_shrink_0()
+                                        .px(dp(8.))
+                                        .font(numerals.clone())
+                                        .text_right()
+                                        .text_ellipsis()
+                                        .when(!selected, |cell| cell.text_color(rgb(0xaaaaaa)))
+                                        .child(entry.bytes.map_or("—".into(), format_size)),
+                                )
+                        })
+                        .collect()
+                })
+                .w_full()
+                .flex_1()
+                .min_h(dp(0.))
+                .track_scroll(scroll)
+                .px(dp(INSET))
+                // Leave room for the background menu below the last item.
+                .pb(dp(40.)),
+            )
     }
 
     fn remember_tiles(&mut self) {
-        if !self.tile_motion.presented || self.tile_motion.previous.is_some() {
+        let Some(viewport) = &self.tile_motion.viewport else {
+            return;
+        };
+        if self.view_fade.is_some() || self.tile_motion.previous.is_some() {
             return;
         }
-        let mut snapshot = TileSnapshot {
-            entries: None,
-            visible: Vec::new(),
+        let offset = self.scroll.offset();
+        let visible = viewport
+            .visible(offset, self.entries.len())
+            .map(|index| DepartingTile {
+                entry: self.entries[self.order[index]].clone(),
+                position: viewport.position(index, offset),
+                tiles: viewport.tiles,
+                selected: self.is_selected(index),
+                presence: Presence::new(true),
+            })
+            .collect();
+        self.tile_motion.previous = Some(TileSnapshot {
+            entries: self.entries.clone(),
+            visible,
             changed: Instant::now(),
-        };
-        if self.view == View::Tiles
-            && let Some(viewport) = &self.tile_motion.viewport
-        {
-            let offset = self.scroll.offset();
-            snapshot.entries = Some(self.entries.clone());
-            snapshot.visible = viewport
-                .visible(offset, self.entries.len())
-                .map(|index| DepartingTile {
-                    entry: self.entries[self.order[index]].clone(),
-                    position: viewport.position(index, offset),
-                    tiles: viewport.tiles,
-                    selected: self.is_selected(index),
-                    presence: Presence::new(true),
-                })
-                .collect();
-        }
-        self.tile_motion.previous = Some(snapshot);
+        });
     }
 
-    fn animate_tiles(&mut self, columns: usize, window: &Window) {
+    fn animate_tiles(&mut self, window: &Window) {
         let now = Instant::now();
-        self.tile_motion.presented = true;
         let offset = self.scroll.offset();
-        self.tile_motion.viewport = (self.view == View::Tiles).then(|| {
-            let width = self.tile_width(columns, window);
-            TileViewport {
-                tiles: Tiles {
-                    columns,
-                    width,
-                    name_width: width - dp(TILE_NAME_MARGIN).to_pixels(window.rem_size()),
-                },
-                inset: dp(INSET).to_pixels(window.rem_size()),
-                height: self.scroll.bounds().size.height,
-                line: self.line_height(window),
-            }
-        });
         let motion = &mut self.tile_motion;
         if motion.previous.is_none() && motion.entering.is_empty() && motion.departing.is_empty() {
             return;
@@ -2405,7 +2547,7 @@ impl FileList {
             motion.departing.clear();
             return;
         }
-        if motion.previous.is_none() && self.view == View::Tiles {
+        if motion.previous.is_none() {
             for tile in &mut motion.departing {
                 tile.position += offset - motion.offset;
             }
@@ -2422,13 +2564,11 @@ impl FileList {
                         .visible(offset, self.entries.len())
                         .map(|index| &self.entries[self.order[index]].path),
                 );
-                if let Some(old) = previous.entries.take() {
-                    for entry in old.iter() {
-                        if added.is_empty() {
-                            break;
-                        }
-                        added.remove(&entry.path);
+                for entry in previous.entries.iter() {
+                    if added.is_empty() {
+                        break;
                     }
+                    added.remove(&entry.path);
                 }
                 let mut candidates: HashSet<_> = previous
                     .visible
@@ -2565,6 +2705,9 @@ fn tile_line(
             let carried = selected && this.dragging_out.is_some();
             div()
                 .id(("tile", index))
+                .when(this.searching, |tile| {
+                    tile.tooltip(ui::tooltip(entry.path.display().to_string()))
+                })
                 .on_any_mouse_down(this.item_mouse_down(index, list.clone()))
                 .group("tile")
                 .flex_shrink_0()
@@ -2602,7 +2745,7 @@ fn tile_line(
                         .child(native_icons::file_icon(this.icon(entry), TILE_ICON)),
                 )
                 .child(match &this.renaming {
-                    Some(renaming) if renaming.path == entry.path => {
+                    Some(renaming) if this.view == View::Tiles && renaming.path == entry.path => {
                         rename_field(renaming).w(tiles.name_width)
                     }
                     _ => tile_name(entry, tiles.name_width, names, selected, carried),
@@ -2636,6 +2779,25 @@ fn arrow_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_dates_handle_out_of_range_and_pre_epoch_values() {
+        use std::time::Duration;
+        let epoch = SystemTime::UNIX_EPOCH;
+        let distant = Duration::from_secs(10_000_000_000_000);
+        for date in [epoch + distant, epoch - distant] {
+            assert_eq!(
+                modified_label(Some(date), Local::now().date_naive()).as_ref(),
+                "—"
+            );
+        }
+        assert_eq!(
+            local_date(epoch - Duration::from_millis(1))
+                .unwrap()
+                .timestamp(),
+            -1
+        );
+    }
 
     #[test]
     fn dotted_folders_accept_drops_and_packages_do_not() {

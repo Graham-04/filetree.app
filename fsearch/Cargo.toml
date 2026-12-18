@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+crc32fast = "1.5"
 libc = "0.2"
 rayon = "1.12"
 memchr = "2.8"

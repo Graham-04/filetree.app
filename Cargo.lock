@@ -1536,6 +1536,7 @@ dependencies = [
 name = "fsearch"
 version = "0.2.1"
 dependencies = [
+ "crc32fast",
  "libc",
  "memchr",
  "memmap2",

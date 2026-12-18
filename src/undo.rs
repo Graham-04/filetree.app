@@ -93,18 +93,21 @@ impl Change {
     }
 
     pub(super) fn transferred(placed: Vec<Placed>) -> Option<Self> {
-        Self::new(
-            placed
-                .into_iter()
-                .map(|placed| match placed.copied {
-                    true => Step::Placed(placed.to),
-                    false => Step::Moved {
-                        from: placed.from,
-                        to: placed.to,
-                    },
-                })
-                .collect(),
-        )
+        let mut steps = Vec::with_capacity(placed.len());
+        for placed in placed {
+            if let Some(previous) = placed.replaced {
+                steps.push(Step::Trashed(previous));
+            }
+            steps.push(if placed.copied {
+                Step::Placed(placed.to)
+            } else {
+                Step::Moved {
+                    from: placed.from,
+                    to: placed.to,
+                }
+            });
+        }
+        Self::new(steps)
     }
 
     pub(super) fn steps(&self) -> impl Iterator<Item = &Step> {
