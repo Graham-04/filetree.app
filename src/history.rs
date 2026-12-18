@@ -94,24 +94,31 @@ impl History {
             return false;
         }
         self.follow(current);
-        let restore = current.strip_prefix(&location).ok().and_then(|rest| {
-            let child = location.join(rest.components().next()?);
-            let previous = self
-                .back
+        // The trail includes both ancestors and the folders we came up
+        // from. Recover their last visit before clearing forward history.
+        let restore = if self
+            .trail
+            .as_ref()
+            .is_some_and(|trail| trail.starts_with(&location))
+        {
+            self.back
                 .iter()
                 .rev()
                 .chain(self.forward.iter().rev())
-                .find(|visit| visit.folder == location);
-            Some(
-                previous
-                    .and_then(|visit| visit.position.clone())
-                    .unwrap_or_else(|| Position {
+                .find(|visit| visit.folder == location)
+                .and_then(|visit| visit.position.clone())
+                .or_else(|| {
+                    // Only an unseen parent needs to reveal the child we left.
+                    let rest = current.strip_prefix(&location).ok()?;
+                    Some(Position {
                         offset: None,
-                        selected: vec![child],
+                        selected: vec![location.join(rest.components().next()?)],
                         anchor: None,
-                    }),
-            )
-        });
+                    })
+                })
+        } else {
+            None
+        };
         push(
             &mut self.back,
             Visit {
@@ -323,6 +330,38 @@ mod tests {
         );
         assert_eq!(restored.anchor.as_deref(), Some(Path::new("/work/b")));
         assert_eq!(restored.offset, Some(point(px(0.), px(-1543.5))));
+    }
+
+    #[test]
+    fn folder_path_restores_each_level_on_the_way_down() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/work/photos/trip");
+        let trip = Position::capture(
+            point(px(0.), px(-971.5)),
+            [
+                Path::new("/work/photos/trip/one.jpg"),
+                Path::new("/work/photos/trip/two.jpg"),
+            ]
+            .into_iter(),
+            Some(Path::new("/work/photos/trip/two.jpg")),
+        );
+        history.remember(trip.clone());
+        history.visit(&mut folder, "/work/photos".into());
+        let photos = Position::capture(point(px(0.), px(-350.)), std::iter::empty(), None);
+        history.remember(photos.clone());
+        history.visit(&mut folder, "/work".into());
+
+        let next = history.deeper(&folder).into_iter().next().unwrap();
+        history.visit(&mut folder, next);
+        let restored = history.take_position().unwrap();
+        assert_eq!(restored, photos);
+        history.remember(restored);
+        let next = history.deeper(&folder).into_iter().next().unwrap();
+        history.visit(&mut folder, next);
+        assert_eq!(history.take_position(), Some(trip));
+
+        history.visit(&mut folder, "/work/photos/trip/new".into());
+        assert!(history.take_position().is_none());
     }
 
     #[test]
