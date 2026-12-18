@@ -8,17 +8,49 @@ use std::{
 };
 
 const LIMIT: usize = 5_000;
+// Keep the latest selection intact even if it alone exceeds this budget.
+// Older visits retain their scroll offsets when their selection is evicted.
+const SELECTION_BUDGET: usize = 100_000;
+
+/// A saved offset restores the viewport exactly. Without one, reveal the
+/// selected child when going up to a parent we haven't visited yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Position {
+    pub offset: Option<gpui::Point<gpui::Pixels>>,
+    pub selected: Vec<PathBuf>,
+    pub anchor: Option<PathBuf>,
+}
+
+struct Visit {
+    folder: PathBuf,
+    position: Option<Position>,
+}
 
 #[derive(Default)]
 pub(super) struct History {
-    back: VecDeque<PathBuf>,
-    forward: VecDeque<PathBuf>,
+    back: VecDeque<Visit>,
+    forward: VecDeque<Visit>,
+    /// Held across a search or an unfinished folder read. Taken once the
+    /// destination has real rows, never by a preview or live refresh.
+    position: Option<Position>,
     /// The deepest folder on the tab's current path: going up keeps it, so
     /// the way back down is remembered; going anywhere off it replaces it.
     trail: Option<PathBuf>,
 }
 
 impl History {
+    pub(super) fn remember(&mut self, position: Position) {
+        self.position = Some(position);
+    }
+
+    pub(super) fn restoring(&self) -> bool {
+        self.position.is_some()
+    }
+
+    pub(super) fn take_position(&mut self) -> Option<Position> {
+        self.position.take()
+    }
+
     pub(super) fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -34,7 +66,31 @@ impl History {
             return false;
         }
         self.follow(current);
-        push(&mut self.back, std::mem::replace(current, location));
+        let restore = current.strip_prefix(&location).ok().and_then(|rest| {
+            let child = location.join(rest.components().next()?);
+            let previous = self
+                .back
+                .iter()
+                .rev()
+                .chain(self.forward.iter().rev())
+                .find(|visit| visit.folder == location);
+            Some(
+                previous
+                    .and_then(|visit| visit.position.clone())
+                    .unwrap_or_else(|| Position {
+                        offset: None,
+                        selected: vec![child],
+                        anchor: None,
+                    }),
+            )
+        });
+        push(
+            &mut self.back,
+            Visit {
+                folder: std::mem::replace(current, location),
+                position: std::mem::replace(&mut self.position, restore),
+            },
+        );
         self.forward.clear();
         self.follow(current);
         true
@@ -42,14 +98,24 @@ impl History {
 
     pub(super) fn go_back(&mut self, current: &mut PathBuf) -> bool {
         self.follow(current);
-        let moved = step(&mut self.back, &mut self.forward, current);
+        let moved = step(
+            &mut self.back,
+            &mut self.forward,
+            current,
+            &mut self.position,
+        );
         self.follow(current);
         moved
     }
 
     pub(super) fn go_forward(&mut self, current: &mut PathBuf) -> bool {
         self.follow(current);
-        let moved = step(&mut self.forward, &mut self.back, current);
+        let moved = step(
+            &mut self.forward,
+            &mut self.back,
+            current,
+            &mut self.position,
+        );
         self.follow(current);
         moved
     }
@@ -73,6 +139,31 @@ impl History {
             .collect()
     }
 
+    /// A deleted folder must not become the next Back destination.
+    /// Consume adjacent visits to the fallback and preserve the way forward.
+    pub(super) fn recover(&mut self, current: &mut PathBuf, nearest: &Path) {
+        self.forget_subtree(current);
+        self.position = None;
+        for stack in [&mut self.back, &mut self.forward] {
+            while stack.back().is_some_and(|visit| visit.folder == nearest) {
+                let position = stack.pop_back().and_then(|visit| visit.position);
+                self.position = self.position.take().or(position);
+            }
+        }
+        *current = nearest.to_owned();
+        self.follow(current);
+    }
+
+    pub(super) fn forget_subtree(&mut self, root: &Path) {
+        self.back.retain(|visit| !visit.folder.starts_with(root));
+        self.forward.retain(|visit| !visit.folder.starts_with(root));
+        self.trail.take_if(|p| p.starts_with(root));
+        for place in self.positions_mut() {
+            place.selected.retain(|p| !p.starts_with(root));
+            place.anchor.take_if(|p| p.starts_with(root));
+        }
+    }
+
     /// Points remembered locations at a folder's new name.
     pub(super) fn rename(&mut self, from: &Path, to: &Path) {
         let moved = |path: &mut PathBuf| {
@@ -80,9 +171,22 @@ impl History {
                 *path = to.join(rest);
             }
         };
-        self.back.iter_mut().for_each(moved);
-        self.forward.iter_mut().for_each(moved);
+        for visit in self.back.iter_mut().chain(&mut self.forward) {
+            moved(&mut visit.folder);
+        }
+        for place in self.positions_mut() {
+            place.selected.iter_mut().for_each(moved);
+            place.anchor.iter_mut().for_each(moved);
+        }
         self.trail.iter_mut().for_each(moved);
+    }
+
+    fn positions_mut(&mut self) -> impl Iterator<Item = &mut Position> {
+        self.back
+            .iter_mut()
+            .chain(&mut self.forward)
+            .filter_map(|visit| visit.position.as_mut())
+            .chain(&mut self.position)
     }
 
     /// Keeps the trail if `current` is on it, else starts a new one there.
@@ -99,17 +203,139 @@ impl History {
     }
 }
 
-fn step(from: &mut VecDeque<PathBuf>, to: &mut VecDeque<PathBuf>, current: &mut PathBuf) -> bool {
+fn step(
+    from: &mut VecDeque<Visit>,
+    to: &mut VecDeque<Visit>,
+    current: &mut PathBuf,
+    position: &mut Option<Position>,
+) -> bool {
     let Some(location) = from.pop_back() else {
         return false;
     };
-    push(to, std::mem::replace(current, location));
+    push(
+        to,
+        Visit {
+            folder: std::mem::replace(current, location.folder),
+            position: std::mem::replace(position, location.position),
+        },
+    );
     true
 }
 
-fn push(stack: &mut VecDeque<PathBuf>, location: PathBuf) {
+fn push(stack: &mut VecDeque<Visit>, location: Visit) {
     if stack.len() == LIMIT {
         stack.pop_front();
     }
+    let mut remaining =
+        SELECTION_BUDGET.saturating_sub(location.position.as_ref().map_or(0, |p| p.selected.len()));
+    for position in stack.iter_mut().rev().filter_map(|v| v.position.as_mut()) {
+        if position.selected.len() > remaining {
+            position.selected = Vec::new();
+            position.anchor = None;
+        } else {
+            remaining -= position.selected.len();
+        }
+    }
     stack.push_back(location);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px};
+
+    #[test]
+    fn back_and_forward_restore_each_visit_even_before_a_read_finishes() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/work");
+        let first = Position {
+            offset: Some(point(px(0.), px(-1543.5))),
+            selected: vec!["/work/a".into(), "/work/b".into()],
+            anchor: Some("/work/b".into()),
+        };
+        let second = Position {
+            offset: Some(point(px(0.), px(-32.))),
+            selected: vec![],
+            anchor: None,
+        };
+        history.remember(first.clone());
+        history.visit(&mut folder, "/other".into());
+        history.visit(&mut folder, "/work".into());
+        history.remember(second.clone());
+        assert!(history.go_back(&mut folder));
+        assert!(history.go_back(&mut folder));
+        assert_eq!(folder, Path::new("/work"));
+        // Reverse course while the original folder is still loading.
+        assert!(history.go_forward(&mut folder));
+        assert!(history.go_forward(&mut folder));
+        assert_eq!(history.take_position(), Some(second));
+        assert!(history.go_back(&mut folder));
+        assert!(history.go_back(&mut folder));
+        assert_eq!(history.take_position(), Some(first));
+        assert!(!history.restoring());
+    }
+
+    #[test]
+    fn up_restores_the_parent_selection_after_a_rename() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/work");
+        let offset = Some(point(px(0.), px(-630.)));
+        history.remember(Position {
+            offset,
+            selected: vec!["/work/a".into(), "/work/b".into()],
+            anchor: Some("/work/a".into()),
+        });
+        history.visit(&mut folder, "/work/b".into());
+        history.rename(Path::new("/work/a"), Path::new("/work/renamed"));
+        history.visit(&mut folder, "/work".into());
+        let restored = history.take_position().unwrap();
+        assert_eq!(restored.offset, offset);
+        assert_eq!(
+            restored.selected,
+            [Path::new("/work/renamed"), Path::new("/work/b")]
+        );
+        assert_eq!(restored.anchor.as_deref(), Some(Path::new("/work/renamed")));
+        assert_eq!(history.deeper(&folder), [Path::new("/work/b")]);
+    }
+
+    #[test]
+    fn a_missing_folder_does_not_trap_back_or_erase_forward() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/start");
+        history.visit(&mut folder, "/work".into());
+        history.remember(Position {
+            offset: Some(point(px(0.), px(-525.))),
+            selected: vec!["/work/removed".into()],
+            anchor: Some("/work/removed".into()),
+        });
+        history.visit(&mut folder, "/work/removed".into());
+        history.visit(&mut folder, "/other".into());
+        assert!(history.go_back(&mut folder));
+        history.recover(&mut folder, Path::new("/work"));
+        let restored = history.take_position().unwrap();
+        assert_eq!(restored.offset.unwrap().y, px(-525.));
+        assert!(restored.selected.is_empty());
+        assert!(restored.anchor.is_none());
+        assert!(history.go_back(&mut folder));
+        assert_eq!(folder, Path::new("/start"));
+        assert!(history.go_forward(&mut folder));
+        assert!(history.go_forward(&mut folder));
+        assert_eq!(folder, Path::new("/other"));
+    }
+
+    #[test]
+    fn up_to_an_unseen_parent_reveals_the_direct_child() {
+        let mut history = History::default();
+        let mut folder = PathBuf::from("/Volumes/Disk/photos/trip");
+        history.visit(&mut folder, "/Volumes".into());
+        let position = history.take_position().unwrap();
+        assert_eq!(position.selected, [Path::new("/Volumes/Disk")]);
+        assert!(position.offset.is_none());
+        history.remember(position);
+        history.visit(&mut folder, "/work".into());
+        history.forget_subtree(Path::new("/Volumes/Disk"));
+        assert!(history.go_back(&mut folder));
+        assert!(history.take_position().unwrap().selected.is_empty());
+        assert!(!history.can_go_back());
+    }
 }

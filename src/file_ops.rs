@@ -1,10 +1,10 @@
-//! Changes to files on disk: Move to Trash, Rename, New Folder, and moving or
+//! Changes to files on disk: Move to Trash, Rename, creating items, and moving or
 //! copying items into a folder. Each validates its input and leaves the disk
 //! unchanged when it fails. Operations on several items report what they did
 //! before any failure, so every change can be undone.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, OsStr},
     fs,
     io::{self, ErrorKind},
@@ -36,7 +36,18 @@ pub(super) fn trash(paths: &[PathBuf]) -> (Vec<Trashed>, Option<anyhow::Error>) 
                 original: path.clone(),
                 in_trash,
             }),
-            Err(error) => return (trashed, Some(error)),
+            Err(error) => {
+                let error = if trashed.is_empty() {
+                    error
+                } else {
+                    error.context(format!(
+                        "Moved {} of {} items to the Trash",
+                        trashed.len(),
+                        paths.len()
+                    ))
+                };
+                return (trashed, Some(error));
+            }
         }
     }
     (trashed, None)
@@ -58,7 +69,11 @@ fn trash_one(path: &Path) -> Result<PathBuf> {
             error: &mut error
         ];
         if !done {
-            bail!("Could not move {} to the Trash", path.display());
+            let message = format!("Could not move {} to the Trash", path.display());
+            if let Some(detail) = crate::system::failure_detail(error) {
+                return Err(anyhow::Error::msg(detail).context(message));
+            }
+            bail!(message);
         }
         path_of(resulting)
             .with_context(|| format!("macOS did not report where {} went", path.display()))
@@ -68,11 +83,27 @@ fn trash_one(path: &Path) -> Result<PathBuf> {
 /// Moves a trashed item back where it came from. Refuses if something else
 /// now has its name, rather than replacing it.
 pub(super) fn put_back(item: &Trashed) -> Result<()> {
-    move_item(&item.in_trash, &item.original)
+    restore_move(&item.in_trash, &item.original)
 }
 
-/// Moves one item to exactly `to`, never replacing anything already there.
-pub(super) fn move_item(from: &Path, to: &Path) -> Result<()> {
+/// Undo and redo must preserve the exact name. For a move between disks
+/// use the same verified copy as the original move, including on undo.
+pub(super) fn restore_move(from: &Path, to: &Path) -> Result<()> {
+    let folder = to.parent().context("Cannot restore the root directory")?;
+    let source = fs::symlink_metadata(from)?;
+    if source.dev() == fs::metadata(folder)?.dev() {
+        return move_item(from, to);
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        bail!("{} already exists", to.display());
+    }
+    let item = Item::new(from.to_owned(), folder.to_owned());
+    transfer_to(&item, source, to.to_owned(), false, false)?.context("Move cancelled")?;
+    Ok(())
+}
+
+/// Publish a staged item or move an item on the same disk.
+fn move_item(from: &Path, to: &Path) -> Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         bail!("{} already exists", to.display());
     }
@@ -102,25 +133,40 @@ pub(super) fn rename(path: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Creates “untitled folder” in `folder`, numbering it if that name is taken,
-/// and returns its path.
-pub(super) fn new_folder(folder: &Path) -> Result<PathBuf> {
-    for number in 1.. {
-        let name = match number {
-            1 => "untitled folder".to_owned(),
-            number => format!("untitled folder {number}"),
+pub(super) enum NewItem {
+    File,
+    Folder,
+}
+
+impl NewItem {
+    /// Creates an empty item, numbering its default name if it is taken.
+    pub(super) fn create(self, folder: &Path) -> Result<PathBuf> {
+        let (name, kind) = match self {
+            Self::File => ("untitled", "file"),
+            Self::Folder => ("untitled folder", "folder"),
         };
-        let path = folder.join(name);
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Could not create a folder in {}", folder.display()));
+        for number in 1.. {
+            let path = if number == 1 {
+                folder.join(name)
+            } else {
+                folder.join(format!("{name} {number}"))
+            };
+            let created = match self {
+                Self::File => fs::File::create_new(&path).map(drop),
+                Self::Folder => fs::create_dir(&path),
+            };
+            match created {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Could not create a {kind} in {}", folder.display())
+                    });
+                }
             }
         }
+        unreachable!("item numbers do not run out")
     }
-    unreachable!("folder numbers do not run out")
 }
 
 /// How `transfer` decides between moving and copying.
@@ -177,6 +223,17 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
         bail!("Cannot put {} inside itself", path.display());
     }
     let target = free_name(folder, name, in_place);
+    transfer_to(item, source, target, copy, same_volume)
+}
+
+fn transfer_to(
+    item: &Item,
+    source: fs::Metadata,
+    target: PathBuf,
+    copy: bool,
+    same_volume: bool,
+) -> Result<Option<Placed>> {
+    let path = item.source.as_path();
     if !item.advance(Status::Preparing { copy }) {
         return Ok(None);
     }
@@ -186,7 +243,8 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
         }
         move_item(path, &target)?;
     } else {
-        let size = content_size(path, &source, !copy, || item.is_cancelled());
+        let mut snapshot = (!copy).then(HashMap::new);
+        let size = content_size(path, &source, snapshot.as_mut(), || item.is_cancelled());
         let total = if copy {
             size.ok()
         } else {
@@ -206,24 +264,27 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
             file_manager(Op::Copy, path, &target)?;
         }
         if !copy {
-            // Keep the complete destination if the source cannot be removed.
-            // Check the original before touching it in case it was replaced
-            // or edited during the copy.
+            // Validate every descendant, including entries added after their
+            // parent was copied. Keep the published copy on any failure.
             let remove = || -> Result<()> {
+                let published = fs::symlink_metadata(&target)?;
                 let current = fs::symlink_metadata(path)?;
+                let mut now = HashMap::new();
+                content_size(path, &current, Some(&mut now), || false)?;
                 anyhow::ensure!(
-                    (source.dev(), source.ino(), source.len(), source.modified()?)
-                        == (
-                            current.dev(),
-                            current.ino(),
-                            current.len(),
-                            current.modified()?
-                        ),
+                    stamp(&source) == stamp(&current) && snapshot.as_ref() == Some(&now),
                     "The source changed during the copy"
                 );
-                file_manager(Op::Remove, path, &target)
+                anyhow::ensure!(
+                    stamp(&published) == stamp(&fs::symlink_metadata(&target)?),
+                    "The destination changed during verification"
+                );
+                // A writer can still race the check. Preserve the original
+                // in the source volume's Trash, or leave it in place.
+                trash_one(path)?;
+                Ok(())
             };
-            remove().context("The copy finished, but the original could not be removed")?;
+            remove().context("The copy finished, but the original could not be moved to Trash")?;
         }
     }
     Ok(Some(Placed {
@@ -233,11 +294,30 @@ pub(super) fn transfer(item: &Item, mode: Transfer) -> Result<Option<Placed>> {
     }))
 }
 
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn stamp(meta: &fs::Metadata) -> Stamp {
+    Stamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        bytes: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    }
+}
+
 /// Counts logical regular-file data without following symbolic links.
 fn content_size(
     path: &Path,
     root: &fs::Metadata,
-    moving: bool,
+    mut snapshot: Option<&mut HashMap<PathBuf, Stamp>>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<u64> {
     if !root.is_dir() {
@@ -255,8 +335,11 @@ fn content_size(
         };
         let entry = entry?;
         let metadata = entry.metadata()?;
-        if moving && metadata.dev() != root.dev() {
-            return Err(io::Error::other("The folder contains a mounted volume"));
+        if let Some(snapshot) = &mut snapshot {
+            if metadata.dev() != root.dev() {
+                return Err(io::Error::other("The folder contains a mounted volume"));
+            }
+            snapshot.insert(entry.path(), stamp(&metadata));
         }
         if metadata.is_dir() {
             directories.push(fs::read_dir(entry.path())?);
@@ -268,7 +351,7 @@ fn content_size(
 }
 
 pub(super) fn item_size(path: &Path, metadata: &fs::Metadata) -> io::Result<u64> {
-    content_size(path, metadata, false, || false)
+    content_size(path, metadata, None, || false)
 }
 
 /// Keeps an incomplete output outside its final name, on the same volume.
@@ -371,6 +454,148 @@ pub(super) fn compress(paths: &[PathBuf]) -> Result<PathBuf> {
         "Could not compress selection. {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    move_item(&staged, &target)?;
+    Ok(target)
+}
+
+/// A format Convert can write, through macOS's own image I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ImageFormat {
+    Jpeg,
+    Png,
+    Heic,
+    Avif,
+    Tiff,
+}
+
+impl ImageFormat {
+    const ALL: [Self; 5] = [Self::Jpeg, Self::Png, Self::Heic, Self::Avif, Self::Tiff];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::Png => "PNG",
+            Self::Heic => "HEIC",
+            Self::Avif => "AVIF",
+            Self::Tiff => "TIFF",
+        }
+    }
+
+    fn type_identifier(self) -> &'static CStr {
+        match self {
+            Self::Jpeg => c"public.jpeg",
+            Self::Png => c"public.png",
+            Self::Heic => c"public.heic",
+            Self::Avif => c"public.avif",
+            Self::Tiff => c"public.tiff",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Heic => "heic",
+            Self::Avif => "avif",
+            Self::Tiff => "tiff",
+        }
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        Self::ALL.into_iter().find(|format| match format {
+            Self::Jpeg => matches!(extension.as_str(), "jpg" | "jpeg"),
+            Self::Tiff => matches!(extension.as_str(), "tif" | "tiff"),
+            format => extension == format.extension(),
+        })
+    }
+}
+
+/// Whether `path` names an image macOS can read, judged by its extension so
+/// the context menu can ask without touching the disk.
+pub(super) fn is_convertible_image(path: &Path) -> bool {
+    const READABLE: &[&str] = &[
+        "jpg", "jpeg", "png", "heic", "heif", "avif", "webp", "jxl", "tif", "tiff", "gif", "bmp",
+        "psd", "jp2", "tga", "exr", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+    ];
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            READABLE
+                .iter()
+                .any(|readable| extension.eq_ignore_ascii_case(readable))
+        })
+}
+
+/// The formats this Mac can write, leaving out one every path is already in.
+pub(super) fn image_conversions(paths: &[PathBuf]) -> Vec<ImageFormat> {
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageDestinationCopyTypeIdentifiers() -> id;
+    }
+    // SAFETY: the copied array is owned by the StrongPtr, which releases it;
+    // the strings are autoreleased into the pool, which outlives their use.
+    unsafe {
+        let _pool = StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
+        let writable = CGImageDestinationCopyTypeIdentifiers();
+        if writable == nil {
+            return Vec::new();
+        }
+        let writable = StrongPtr::new(writable);
+        ImageFormat::ALL
+            .into_iter()
+            .filter(|format| {
+                !paths
+                    .iter()
+                    .all(|path| ImageFormat::of(path) == Some(*format))
+            })
+            .filter(|format| {
+                let identifier: id = msg_send![class!(NSString),
+                    stringWithUTF8String: format.type_identifier().as_ptr()
+                ];
+                let contains: BOOL = msg_send![*writable, containsObject: identifier];
+                contains == YES
+            })
+            .collect()
+    }
+}
+
+/// Writes a copy of the image at `path` in `format` beside it, numbered if
+/// the name is taken, and returns where it went.
+pub(super) fn convert_image(path: &Path, format: ImageFormat) -> Result<PathBuf> {
+    let folder = path.parent().context("Cannot convert the top of a disk")?;
+    let mut name = path
+        .file_stem()
+        .context("The source has no name")?
+        .to_os_string();
+    name.push(".");
+    name.push(format.extension());
+    let target = free_name(folder, &name, false);
+    let stage = StagingDir::new(folder)?;
+    let staged = stage
+        .0
+        .join(Path::new("converted").with_extension(format.extension()));
+    let output = Command::new("/usr/bin/sips")
+        .arg("-s")
+        .arg("format")
+        .arg(OsStr::from_bytes(format.type_identifier().to_bytes()))
+        .arg(path)
+        .arg("--out")
+        .arg(&staged)
+        .output()
+        .context("Could not start the image converter")?;
+    // sips can report a failure on stdout and still exit successfully.
+    if !output.status.success() || fs::symlink_metadata(&staged).is_err() {
+        let mut detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if detail.is_empty() {
+            detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        }
+        bail!(
+            "Could not convert {} to {}. {detail}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            format.label()
+        );
+    }
     move_item(&staged, &target)?;
     Ok(target)
 }
@@ -570,12 +795,22 @@ fn free_name(folder: &Path, name: &std::ffi::OsStr, duplicate: bool) -> PathBuf 
 enum Op {
     Move,
     Copy,
-    Remove,
 }
 
 /// An autoreleased file URL for `path`, decoded by Foundation so names that
 /// are not UTF-8 work. Call inside an autorelease pool.
 pub(super) unsafe fn file_url(manager: id, path: &Path) -> Option<id> {
+    // SAFETY: the caller holds an autorelease pool.
+    unsafe { file_url_with_type(manager, path, None) }
+}
+
+pub(super) unsafe fn file_url_with_type(
+    manager: id,
+    path: &Path,
+    directory: Option<bool>,
+) -> Option<id> {
+    // URLs identify the item by its path. Avoid NSURL's implicit file
+    // type lookup on the caller's thread, including clipboard and drag.
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: the caller holds an autorelease pool; both objects are autoreleased.
     unsafe {
@@ -583,7 +818,12 @@ pub(super) unsafe fn file_url(manager: id, path: &Path) -> Option<id> {
             stringWithFileSystemRepresentation: bytes.as_ptr().cast::<std::ffi::c_char>()
             length: bytes.len()
         ];
-        (string != nil).then(|| msg_send![class!(NSURL), fileURLWithPath: string])
+        (string != nil).then(|| match directory {
+            Some(directory) => {
+                msg_send![class!(NSURL), fileURLWithPath: string isDirectory: directory as BOOL]
+            }
+            None => msg_send![class!(NSURL), fileURLWithPath: string],
+        })
     }
 }
 
@@ -619,18 +859,17 @@ fn file_manager(op: Op, from: &Path, to: &Path) -> Result<()> {
         let done: bool = match op {
             Op::Move => msg_send![manager, moveItemAtURL: source toURL: target error: &mut error],
             Op::Copy => msg_send![manager, copyItemAtURL: source toURL: target error: &mut error],
-            Op::Remove => msg_send![manager, removeItemAtURL: source error: &mut error],
         };
         if !done {
-            bail!(
-                "Could not {} {}",
-                match op {
-                    Op::Move => "move",
-                    Op::Copy => "copy",
-                    Op::Remove => "remove",
-                },
-                from.display()
-            );
+            let action = match op {
+                Op::Move => "move",
+                Op::Copy => "copy",
+            };
+            let message = format!("Could not {action} {} to {}", from.display(), to.display());
+            if let Some(detail) = crate::system::failure_detail(error) {
+                return Err(anyhow::Error::msg(detail).context(message));
+            }
+            bail!(message);
         }
     }
     Ok(())
@@ -648,6 +887,56 @@ pub(super) fn path_text(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_a_copy_beside_the_original_without_overwriting() {
+        // A 1×1 PNG.
+        const PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let source = scratch.0.join("Photo.PNG");
+        let taken = scratch.0.join("Photo.jpg");
+        fs::write(&source, PNG).unwrap();
+        fs::write(&taken, "keep this").unwrap();
+
+        let offered = image_conversions(std::slice::from_ref(&source));
+        assert!(offered.contains(&ImageFormat::Jpeg));
+        assert!(!offered.contains(&ImageFormat::Png));
+
+        let converted = convert_image(&source, ImageFormat::Jpeg).unwrap();
+
+        assert_eq!(converted, scratch.0.join("Photo 2.jpg"));
+        assert!(
+            fs::read(&converted)
+                .unwrap()
+                .starts_with(&[0xff, 0xd8, 0xff])
+        );
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "keep this");
+        assert!(convert_image(&taken, ImageFormat::Png).is_err());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn new_file_skips_taken_names_without_overwriting_them() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let existing = scratch.0.join("untitled");
+        let existing_folder = scratch.0.join("untitled 2");
+        fs::write(&existing, "keep this").unwrap();
+        fs::create_dir(&existing_folder).unwrap();
+
+        let created = NewItem::File.create(&scratch.0).unwrap();
+
+        assert_eq!(created, scratch.0.join("untitled 3"));
+        assert!(fs::read(created).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(existing).unwrap(), "keep this");
+        assert!(existing_folder.is_dir());
+    }
 
     #[test]
     fn reads_finder_tags_and_keeps_custom_colors_through_edits() {
@@ -696,6 +985,128 @@ mod tests {
                 .iter()
                 .any(|(tag, checked)| *tag == tags[0] && *checked)
         );
+    }
+
+    #[test]
+    fn trash_reports_the_failed_path_and_leaves_later_items_alone() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let missing = scratch.0.join("missing");
+        let later = scratch.0.join("later");
+        fs::write(&later, "untouched").unwrap();
+        let (removed, error) = trash(&[missing.clone(), later.clone()]);
+        assert!(removed.is_empty());
+        assert!(format!("{:#}", error.unwrap()).contains(&missing.display().to_string()));
+        assert_eq!(fs::read_to_string(later).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn partial_undo_reports_the_conflict_and_redoes_only_the_success() {
+        use crate::undo::{Change, Step};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let before = scratch.0.join("before");
+        let after = scratch.0.join("after");
+        let occupied = scratch.0.join("occupied");
+        let other = scratch.0.join("other");
+        fs::write(&after, "first").unwrap();
+        fs::write(&other, "second").unwrap();
+        let change = Change::new(vec![
+            Step::Moved {
+                from: before.clone(),
+                to: after.clone(),
+            },
+            Step::Moved {
+                from: occupied.clone(),
+                to: other.clone(),
+            },
+        ])
+        .unwrap();
+        fs::write(&occupied, "unrelated").unwrap();
+        let (redo, error) = change.revert();
+        let detail = format!("{:#}", error.unwrap());
+        assert!(detail.contains("1 of 2"));
+        assert!(detail.contains(&occupied.display().to_string()));
+        assert_eq!(fs::read_to_string(&before).unwrap(), "first");
+        assert!(!after.exists());
+        let (_, error) = redo.unwrap().revert();
+        assert!(error.is_none());
+        assert_eq!(fs::read_to_string(after).unwrap(), "first");
+        assert!(!before.exists());
+        assert_eq!(fs::read_to_string(other).unwrap(), "second");
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn undo_refuses_a_replacement_at_the_same_path() {
+        use crate::undo::{Change, Step};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let current = scratch.0.join("current");
+        let original = scratch.0.join("original");
+        fs::write(&current, "original contents").unwrap();
+        let change = Change::new(vec![Step::Moved {
+            from: original.clone(),
+            to: current.clone(),
+        }])
+        .unwrap();
+        fs::rename(&current, scratch.0.join("elsewhere")).unwrap();
+        fs::write(&current, "different file").unwrap();
+        let (inverse, error) = change.revert();
+        assert!(error.is_some() && inverse.is_none());
+        assert!(!original.exists());
+        assert_eq!(fs::read_to_string(&current).unwrap(), "different file");
+    }
+
+    #[test]
+    fn disconnect_forgets_both_ends_of_a_move_but_keeps_unrelated_undo() {
+        use crate::undo::{Change, Step, UndoHistory};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let volume = scratch.0.join("Drive");
+        fs::create_dir(&volume).unwrap();
+        let local = scratch.0.join("local");
+        let moved = scratch.0.join("moved");
+        fs::write(&local, "").unwrap();
+        fs::write(&moved, "").unwrap();
+        let mut history = UndoHistory::default();
+        history.record(Change::new(vec![
+            Step::Placed(local.clone()),
+            Step::Moved {
+                from: volume.join("moved"),
+                to: moved,
+            },
+        ]));
+        history.undone(Change::new(vec![Step::Placed(volume.clone())]));
+        history.forget_volume(&volume);
+        assert!(history.take_redo().is_none());
+        assert!(
+            history
+                .take_undo()
+                .unwrap()
+                .steps()
+                .eq([&Step::Placed(local)])
+        );
+    }
+
+    #[test]
+    fn changing_nested_contents_invalidates_a_move() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let dir = scratch.0.join("folder");
+        fs::create_dir(&dir).unwrap();
+        let child = dir.join("file");
+        fs::write(&child, "before").unwrap();
+        let snapshot = || {
+            let mut tree = HashMap::new();
+            content_size(
+                &scratch.0,
+                &fs::metadata(&scratch.0).unwrap(),
+                Some(&mut tree),
+                || false,
+            )
+            .unwrap();
+            tree
+        };
+        let before = snapshot();
+        assert!(before == snapshot());
+        fs::write(child, "an edit during copying").unwrap();
+        assert!(before != snapshot());
     }
 
     #[test]

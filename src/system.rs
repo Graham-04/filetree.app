@@ -2,10 +2,7 @@
 //! paste work with Finder both ways), Show in Finder, and the apps that can
 //! open a file.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use block::ConcreteBlock;
@@ -26,7 +23,7 @@ pub(super) fn copy_files(paths: &[PathBuf]) {
         let manager: id = msg_send![class!(NSFileManager), defaultManager];
         let urls: id = msg_send![class!(NSMutableArray), array];
         for path in paths {
-            if let Some(url) = file_url(manager, path) {
+            if let Some(url) = crate::file_ops::file_url_with_type(manager, path, Some(false)) {
                 let _: () = msg_send![urls, addObject: url];
             }
         }
@@ -70,7 +67,7 @@ pub(super) fn show_in_finder(paths: &[PathBuf]) {
         let manager: id = msg_send![class!(NSFileManager), defaultManager];
         let urls: id = msg_send![class!(NSMutableArray), array];
         for path in paths {
-            if let Some(url) = file_url(manager, path) {
+            if let Some(url) = crate::file_ops::file_url_with_type(manager, path, Some(false)) {
                 let _: () = msg_send![urls, addObject: url];
             }
         }
@@ -90,8 +87,7 @@ pub(super) struct App {
 
 /// The apps macOS knows can open `path`, the default first, then by name.
 pub(super) fn apps_for(path: &Path) -> Vec<App> {
-    // SAFETY: main thread; the pool releases the autoreleased objects, and
-    // every path and name is copied out before it drains.
+    // SAFETY: workspace lookups use a worker-local pool. Copy paths and names before draining.
     unsafe {
         let _pool = StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
         let manager: id = msg_send![class!(NSFileManager), defaultManager];
@@ -167,6 +163,7 @@ unsafe extern "C" {
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
+    static NSWorkspaceVolumeURLKey: id;
     static NSWorkspaceDidMountNotification: id;
     static NSWorkspaceDidUnmountNotification: id;
     static NSWorkspaceDidRenameVolumeNotification: id;
@@ -179,21 +176,26 @@ pub(super) struct VolumeObserver {
 }
 
 impl VolumeObserver {
-    pub(super) fn new() -> (Self, mpsc::Receiver<()>) {
-        let (wake, changes) = mpsc::channel(0);
-        let wake = Mutex::new(wake);
+    pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<Option<PathBuf>>) {
+        let (wake, changes) = mpsc::unbounded();
         // SAFETY: Called on the main thread. The copied block may run on the
-        // posting thread, so it only signals through the protected sender.
+        // posting thread, so only owned paths cross the channel.
         unsafe {
             let _pool = StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
             let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
             let center: id = msg_send![workspace, notificationCenter];
-            let block = ConcreteBlock::new(move |_: id| {
-                // A pending wake already causes the full volume list to be read.
-                let _ = wake
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .try_send(());
+            let block = ConcreteBlock::new(move |notification: id| {
+                let name: id = msg_send![notification, name];
+                let unmounted: BOOL =
+                    msg_send![name, isEqualToString: NSWorkspaceDidUnmountNotification];
+                let removed = if unmounted == YES {
+                    let info: id = msg_send![notification, userInfo];
+                    let url: id = msg_send![info, objectForKey: NSWorkspaceVolumeURLKey];
+                    path_of(url)
+                } else {
+                    None
+                };
+                let _ = wake.unbounded_send(removed);
             })
             .copy();
             let tokens = [
@@ -259,21 +261,27 @@ pub(super) fn volumes() -> Vec<Volume> {
                     return None;
                 }
                 let values: id = msg_send![url, resourceValuesForKeys: keys error: nil];
-                let flag = |key: id| -> bool {
-                    let value: id = msg_send![values, objectForKey: key];
-                    value != nil && {
-                        let on: BOOL = msg_send![value, boolValue];
-                        on == YES
-                    }
+                // Unavailable volume keys may be NSNull. An unknown
+                // internal/local flag is not evidence of a removable disk.
+                let null: id = msg_send![class!(NSNull), null];
+                let value = |key: id| {
+                    let item: id = msg_send![values, objectForKey: key];
+                    (item != nil && item != null).then_some(item)
                 };
-                let name: id = msg_send![values, objectForKey: NSURLVolumeLocalizedNameKey];
-                let name = string(name).unwrap_or_else(|| path.display().to_string());
-                let network = !flag(NSURLVolumeIsLocalKey);
+                let flag = |key| {
+                    value(key).map(|item| {
+                        let on: BOOL = msg_send![item, boolValue];
+                        on == YES
+                    })
+                };
+                let name = value(NSURLVolumeLocalizedNameKey)
+                    .and_then(|item| string(item))
+                    .unwrap_or_else(|| path.display().to_string());
                 let ejectable = path != Path::new("/")
-                    && (flag(NSURLVolumeIsEjectableKey)
-                        || flag(NSURLVolumeIsRemovableKey)
-                        || !flag(NSURLVolumeIsInternalKey)
-                        || network);
+                    && (flag(NSURLVolumeIsEjectableKey) == Some(true)
+                        || flag(NSURLVolumeIsRemovableKey) == Some(true)
+                        || flag(NSURLVolumeIsInternalKey) == Some(false)
+                        || flag(NSURLVolumeIsLocalKey) == Some(false));
                 Some(Volume {
                     path,
                     name,
@@ -304,10 +312,32 @@ pub(super) fn eject(path: &Path) -> Result<()> {
         let mut error: id = nil;
         let ejected: BOOL = msg_send![workspace, unmountAndEjectDeviceAtURL: url error: &mut error];
         if ejected != YES {
-            bail!("Could not eject {}", path.display());
+            bail!(
+                "{}",
+                failure_detail(error).unwrap_or_else(|| "The disk is still mounted.".into())
+            );
         }
     }
     Ok(())
+}
+
+/// Copies the localized explanation before the caller drains its pool.
+/// The caller must supply a live NSError or nil.
+pub(super) unsafe fn failure_detail(error: id) -> Option<String> {
+    if error == nil {
+        return None;
+    }
+    // SAFETY: Both NSError properties are NSStrings or nil.
+    unsafe {
+        let description = string(msg_send![error, localizedDescription]);
+        let reason = string(msg_send![error, localizedFailureReason]);
+        match (description, reason) {
+            (Some(detail), Some(reason)) if !detail.contains(&reason) => {
+                Some(format!("{detail} {reason}"))
+            }
+            (detail, reason) => detail.or(reason),
+        }
+    }
 }
 
 pub(super) unsafe fn string(value: id) -> Option<String> {

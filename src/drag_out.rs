@@ -44,10 +44,7 @@ pub(super) fn option_held() -> bool {
 
 /// Starts dragging `paths` from the mouse event GPUI is handling now. Returns
 /// false, and nothing happens, outside a mouse drag.
-pub(super) fn begin(window: &Window, paths: &[PathBuf]) -> bool {
-    if paths.is_empty() {
-        return false;
-    }
+pub(super) fn begin<'a>(window: &Window, paths: impl Iterator<Item = (&'a PathBuf, bool)>) -> bool {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return false;
     };
@@ -69,14 +66,25 @@ pub(super) fn begin(window: &Window, paths: &[PathBuf]) -> bool {
         let at: NSPoint = msg_send![view, convertPoint: in_window fromView: nil];
         let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
         let items: id = msg_send![class!(NSMutableArray), array];
-        for (index, path) in paths.iter().enumerate() {
+        let folder = objc::rc::StrongPtr::new(cocoa::foundation::NSString::init_str(
+            cocoa::foundation::NSString::alloc(nil),
+            "public.folder",
+        ));
+        for (index, (path, directory)) in paths.enumerate() {
             let Some(path_string) = native_path(path) else {
                 continue;
             };
-            let url: id = msg_send![class!(NSURL), fileURLWithPath: path_string];
+            let url: id = msg_send![class!(NSURL), fileURLWithPath: path_string isDirectory: directory as BOOL];
             let item: id = msg_send![class!(NSDraggingItem), alloc];
             let item: id = msg_send![item, initWithPasteboardWriter: url];
-            let icon: id = msg_send![workspace, iconForFile: path_string];
+            // Drag setup is synchronous. Ask for the shared type icon
+            // without probing every selected path on the source disk.
+            let extension: id = if directory {
+                *folder
+            } else {
+                msg_send![path_string, pathExtension]
+            };
+            let icon: id = msg_send![workspace, iconForFileType: extension];
             // Stacked slightly, as Finder does, with the pointer at the
             // first icon's center.
             let offset = (index.min(4) as f64) * 4.;

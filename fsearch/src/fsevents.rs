@@ -1,7 +1,7 @@
 //! Whole-disk FSEvents stream, directory granularity, replayable by event id.
 
 use std::ffi::{CStr, c_void};
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, mpsc::Sender};
 
 pub const MUST_SCAN_SUBDIRS: u32 = 0x1;
 pub const USER_DROPPED: u32 = 0x2;
@@ -100,6 +100,7 @@ pub fn current_id() -> u64 {
 }
 
 unsafe extern "C" {
+    fn dispatch_release(object: *mut c_void);
     fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
     fn dispatch_queue_attr_make_with_qos_class(attr: *const c_void, qos: u32, relative_priority: i32) -> *const c_void;
 }
@@ -115,10 +116,17 @@ extern "C" fn on_events(_s: *mut c_void, info: *mut c_void, n: usize, paths: *mu
     let _ = info.tx.send(batch);
 }
 
+// FSEvents retains the callback context for the lifetime of the stream.
+// The creating function holds its own reference, including on failure.
+extern "C" fn retain_info(info: *const c_void) -> *const c_void {
+    // SAFETY: info points into the Arc supplied to FSEventStreamCreate.
+    unsafe { Arc::increment_strong_count(info.cast::<Info>()) };
+    info
+}
+
 extern "C" fn release_info(info: *const c_void) {
-    if !info.is_null() {
-        drop(unsafe { Box::from_raw(info as *mut Info) });
-    }
+    // SAFETY: balances one successful retain_info.
+    unsafe { Arc::decrement_strong_count(info.cast::<Info>()) };
 }
 
 /// A running stream; dropping it stops it.
@@ -141,44 +149,54 @@ impl Drop for Stream {
 
 /// Watch `/` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is dropped.
-pub fn watch(since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> Stream {
+pub fn watch(since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> std::io::Result<Stream> {
     watch_paths(&[b"/"], since, latency, tx, stream)
 }
 
 /// `watch` limited to the subtrees at `paths`, so activity elsewhere on the
 /// disk neither costs callbacks nor makes fseventsd drop this stream's events.
-pub fn watch_paths(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> Stream {
+pub fn watch_paths(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> std::io::Result<Stream> {
     create(paths, since, latency, tx, stream, CREATE_FLAG_NO_DEFER)
 }
 
 /// `watch_paths` that also reports a watched folder itself being moved or
 /// deleted, as an event for that folder flagged `ROOT_CHANGED`.
-pub fn watch_folders(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> Stream {
+pub fn watch_folders(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32) -> std::io::Result<Stream> {
     create(paths, since, latency, tx, stream, CREATE_FLAG_NO_DEFER | CREATE_FLAG_WATCH_ROOT)
 }
 
-fn create(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32, flags: u32) -> Stream {
+fn create(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, stream: u32, flags: u32) -> std::io::Result<Stream> {
     let a = api();
     unsafe {
         let roots: Vec<*const c_void> = paths
             .iter()
             .filter_map(|path| std::ffi::CString::new(*path).ok())
             .map(|path| (a.string)(std::ptr::null(), path.as_ptr(), 0x0800_0100))
+            .filter(|root| !root.is_null())
             .collect();
+        if roots.is_empty() {
+            return Err(std::io::Error::other("No valid folders to watch"));
+        }
         let arr = (a.array)(std::ptr::null(), roots.as_ptr(), roots.len() as isize, a.array_callbacks);
+        let info = Arc::new(Info { tx, stream });
         let ctx = Context {
             version: 0,
-            info: Box::into_raw(Box::new(Info { tx, stream })) as *mut c_void,
-            retain: std::ptr::null(),
+            info: Arc::as_ptr(&info).cast_mut().cast(),
+            retain: retain_info as *const c_void,
             release: release_info as *const c_void,
             copy_description: std::ptr::null(),
         };
+        // Keep ownership until creation succeeds. A successful stream owns
+        // one retained reference until its last callback has completed.
         // Not IgnoreSelf: linked into an app, the app's own renames and moves
         // are exactly what its search must see.
         let s = (a.create)(std::ptr::null(), on_events, &ctx, arr, since, latency, flags);
         (a.cf_release)(arr);
         for root in roots {
             (a.cf_release)(root);
+        }
+        if s.is_null() {
+            return Err(std::io::Error::other("Could not create the FSEvents stream"));
         }
         // The callback only copies paths out, but it must not queue behind
         // busy threads (a first build runs on every core at user-initiated
@@ -187,7 +205,12 @@ fn create(paths: &[&[u8]], since: u64, latency: f64, tx: Sender<Vec<Event>>, str
         let qos = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
         let q = dispatch_queue_create(c"fsearch.fsevents".as_ptr(), dispatch_queue_attr_make_with_qos_class(std::ptr::null(), qos, 0));
         (a.set_queue)(s, q);
-        (a.start)(s);
-        Stream(s)
+        dispatch_release(q);
+        if (a.start)(s) == 0 {
+            (a.invalidate)(s);
+            (a.release)(s);
+            return Err(std::io::Error::other("Could not start the FSEvents stream"));
+        }
+        Ok(Stream(s))
     }
 }

@@ -287,7 +287,23 @@ impl Transfers {
         self.batches.iter().any(|batch| batch.finished)
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn uses_volume(&self, volume: &std::path::Path) -> bool {
+        self.batches
+            .iter()
+            .filter(|batch| !batch.finished)
+            .flat_map(|batch| &batch.items)
+            .any(|item| item.source.starts_with(volume) || item.folder.starts_with(volume))
+    }
+
+    pub(super) fn disconnected(&self, volume: &std::path::Path) {
+        for item in self.batches.iter().flat_map(|batch| &batch.items) {
+            if item.source.starts_with(volume) || item.folder.starts_with(volume) {
+                item.cancel();
+            }
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
         self.batches.iter().any(|batch| !batch.finished)
     }
 
@@ -606,6 +622,22 @@ fn ring(fraction: f32) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_cancels_incoming_and_outgoing_transfers_for_only_that_volume() {
+        let volume = std::path::Path::new("/Volumes/Disk");
+        let incoming = Arc::new(Item::new("/local/file".into(), volume.into()));
+        let outgoing = Arc::new(Item::new(volume.join("file"), "/local".into()));
+        let other = Arc::new(Item::new("/Volumes/Disk 2/file".into(), "/local".into()));
+        let mut transfers = Transfers::default();
+        let batch = transfers.start(vec![incoming.clone(), outgoing.clone(), other.clone()]);
+        assert!(transfers.uses_volume(volume));
+        transfers.disconnected(volume);
+        assert!(incoming.is_cancelled() && outgoing.is_cancelled());
+        assert!(!other.is_cancelled());
+        transfers.finish(batch, false);
+        assert!(!transfers.uses_volume(volume));
+    }
 
     #[test]
     fn tracks_queued_items_and_keeps_failures_until_dismissed() {

@@ -5,7 +5,7 @@
 //! the UI catches up, so a burst of thousands of events wakes it once.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, mpsc},
@@ -31,18 +31,15 @@ struct Pending {
     /// The real paths watched now. Events for anything else are dropped on
     /// the watch thread, so activity deep inside a watched folder never wakes
     /// the UI and the set below stays as small as the watched set.
-    interest: HashSet<PathBuf>,
-    /// Real paths of watched folders that changed.
+    interest: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Changed paths as named by the tabs.
     folders: HashSet<PathBuf>,
     everything: bool,
 }
 
 pub(super) struct FolderWatcher {
-    /// Each watched folder's real path and the paths the app uses for it:
-    /// FSEvents reports real paths, so `/tmp` arrives as `/private/tmp`.
-    watched: Vec<(PathBuf, Vec<PathBuf>)>,
-    events: mpsc::Sender<Vec<Event>>,
-    stream: Option<fsevents::Stream>,
+    requested: Vec<PathBuf>,
+    configure: mpsc::Sender<Vec<PathBuf>>,
     pending: Arc<Mutex<Pending>>,
 }
 
@@ -54,7 +51,7 @@ impl FolderWatcher {
         let (mut wake, woken) = futures::channel::mpsc::channel(0);
         let pending = Arc::new(Mutex::new(Pending::default()));
         let collected = pending.clone();
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("folder-watch".into())
             .spawn(move || {
                 // Ends when the watcher, which owns the last sender, is dropped.
@@ -73,79 +70,87 @@ impl FolderWatcher {
                     }
                 }
             })
-            .ok();
-        let watcher = Self {
-            watched: Vec::new(),
-            events,
-            stream: None,
-            pending,
-        };
-        (watcher, woken)
-    }
-
-    /// Watches exactly `folders`, rebuilding the stream only when the set
-    /// changes. Folders that do not exist are skipped.
-    pub(super) fn watch(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
-        let mut watched: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-        for folder in folders {
-            let Ok(real) = std::fs::canonicalize(&folder) else {
-                continue;
-            };
-            match watched.iter_mut().find(|(known, _)| *known == real) {
-                Some((_, names)) if !names.contains(&folder) => names.push(folder),
-                Some(_) => {}
-                None => watched.push((real, vec![folder])),
-            }
-        }
-        watched.sort();
-        if watched == self.watched {
-            return;
-        }
-        self.watched = watched;
         {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.interest = self.watched.iter().map(|(real, _)| real.clone()).collect();
-            // Changes to folders no longer shown are moot.
-            let interest = pending.interest.clone();
-            pending.folders.retain(|folder| interest.contains(folder));
+            eprintln!("Could not start folder watcher: {error}");
         }
-        let paths: Vec<&[u8]> = self
-            .watched
-            .iter()
-            .map(|(real, _)| real.as_os_str().as_bytes())
-            .collect();
-        // Replace the stream; the old one stops when dropped.
-        self.stream = (!paths.is_empty()).then(|| {
-            fsevents::watch_folders(
-                &paths,
-                fsevents::current_id(),
-                LATENCY,
-                self.events.clone(),
-                0,
-            )
-        });
+        // Registration may wait on a disconnected filesystem. Keep it off
+        // both the UI and the event collector. Never hold Pending during I/O.
+        let (configure, requests) = mpsc::channel::<Vec<PathBuf>>();
+        let state = pending.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("folder-registration".into())
+            .spawn(move || {
+                let mut stream = None;
+                let mut retry = None;
+                loop {
+                    let mut folders = if let Some(previous) = retry.take() {
+                        match requests.recv_timeout(std::time::Duration::from_secs(3)) {
+                            Ok(next) => next,
+                            Err(mpsc::RecvTimeoutError::Timeout) => previous,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(folders) = requests.recv() {
+                        folders
+                    } else {
+                        break;
+                    };
+                    for newer in requests.try_iter() {
+                        folders = newer;
+                    }
+                    let since = fsevents::current_id();
+                    let mut interest = HashMap::<PathBuf, Vec<PathBuf>>::new();
+                    for folder in &folders {
+                        if let Ok(real) = std::fs::canonicalize(folder) {
+                            interest.entry(real).or_default().push(folder.clone());
+                        }
+                    }
+                    let paths: Vec<_> = interest.keys().map(|p| p.as_os_str().as_bytes()).collect();
+                    let next = if paths.is_empty() {
+                        None
+                    } else {
+                        match fsevents::watch_folders(&paths, since, LATENCY, events.clone(), 0) {
+                            Ok(next) => Some(next),
+                            Err(error) => {
+                                eprintln!("Folder watch: {error}");
+                                retry = Some(folders);
+                                continue;
+                            }
+                        }
+                    };
+                    state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .interest = interest;
+                    drop(std::mem::replace(&mut stream, next));
+                }
+            })
+        {
+            eprintln!("Could not start folder registration: {error}");
+        }
+        (
+            Self {
+                requested: Vec::new(),
+                configure,
+                pending,
+            },
+            woken,
+        )
     }
 
-    /// The changes collected since the last call, among the folders
-    /// watched now.
+    pub(super) fn watch(&mut self, mut folders: Vec<PathBuf>) {
+        folders.sort_unstable();
+        folders.dedup();
+        if self.requested != folders {
+            self.requested = folders;
+            let _ = self.configure.send(self.requested.clone());
+        }
+    }
+
     pub(super) fn take(&self) -> Changes {
-        let pending = {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            Pending {
-                interest: HashSet::new(),
-                folders: std::mem::take(&mut pending.folders),
-                everything: std::mem::take(&mut pending.everything),
-            }
-        };
-        let folders = self
-            .watched
-            .iter()
-            .filter(|(real, _)| pending.everything || pending.folders.contains(real))
-            .flat_map(|(_, names)| names.iter().cloned())
-            .collect();
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         Changes {
-            folders,
-            everything: pending.everything,
+            folders: std::mem::take(&mut pending.folders),
+            everything: std::mem::take(&mut pending.everything),
         }
     }
 }
@@ -166,10 +171,10 @@ fn record(pending: &mut Pending, event: Event) -> bool {
         path.pop();
     }
     let path = PathBuf::from(std::ffi::OsString::from_vec(path));
-    if !pending.interest.contains(&path) {
+    let Some(names) = pending.interest.get(&path) else {
         return false;
-    }
-    pending.folders.insert(path);
+    };
+    pending.folders.extend(names.iter().cloned());
     true
 }
 
@@ -180,4 +185,35 @@ pub(super) fn nearest_existing(path: &Path) -> PathBuf {
         .find(|ancestor| ancestor.is_dir())
         .unwrap_or(Path::new("/"))
         .to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_reaches_tabs_using_either_name_of_the_same_folder() {
+        let root = std::env::temp_dir().join(format!("filetree-events-{}", std::process::id()));
+        let folder = root.join("folder");
+        let alias = root.join("alias");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        let (mut watcher, _wake) = FolderWatcher::new();
+        watcher.watch(vec![folder.clone(), alias.clone()]);
+        let mut notified = false;
+        // Registration is asynchronous and FSEvents coalesces on its own schedule.
+        for i in 0..50 {
+            std::fs::write(folder.join(i.to_string()), []).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let changes = watcher.take();
+            if changes.folders.contains(&folder) && changes.folders.contains(&alias) {
+                notified = true;
+                break;
+            }
+        }
+        drop(watcher);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(notified, "No change arrived through the two watched names");
+    }
 }

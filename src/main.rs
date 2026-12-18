@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
@@ -154,13 +154,23 @@ struct BrowserTab {
     id: u64,
     location: PathBuf,
     query: String,
-    request: u64,
+    search_job: Option<SearchJob>,
     search_revision: u64,
     loading: bool,
     list: Entity<FileList>,
     history: history::History,
     live: LiveRefresh,
     reveal: Vec<PathBuf>,
+}
+
+impl BrowserTab {
+    fn remember_position(&mut self, cx: &App) {
+        if self.query.trim().is_empty()
+            && let Some(position) = self.list.read(cx).position()
+        {
+            self.history.remember(position);
+        }
+    }
 }
 
 /// A tab of several panes. Its panes are tabs that left the tab bar to join
@@ -408,9 +418,14 @@ struct FileBrowser {
     /// The window's latest frame, kept for saving at quit.
     window_frame: Option<storage::WindowFrame>,
     _session_hooks: Vec<gpui::Subscription>,
-    /// The on-the-spot index of an unindexed folder being searched.
-    folder_index: Option<Arc<search_index::FolderIndex>>,
-    folder_build: Option<FolderBuild>,
+    folder_indexes: HashMap<PathBuf, Arc<search_index::FolderIndex>>,
+    folder_builds: HashMap<PathBuf, SearchJob>,
+    reads: HashMap<PathBuf, FolderRead>,
+    ejecting: HashSet<PathBuf>,
+    writes: HashMap<PathBuf, usize>,
+    trashing: HashSet<PathBuf>,
+    volume_request: u64,
+    opening: Option<gpui::Task<()>>,
     /// Recent items as ⌘K rows, captured when the menu opens.
     menu_recent: Vec<path_completion::Completion>,
     folders: folder_cache::FolderCache<FileEntry>,
@@ -469,14 +484,8 @@ impl FileBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Saved tabs whose folders are gone are dropped; with none left, the
-        // window opens on Desktop.
-        let mut saved_tabs: Vec<PathBuf> = session
-            .tabs
-            .iter()
-            .filter(|location| location.is_dir())
-            .cloned()
-            .collect();
+        // Validate restored folders through the ordinary background reader.
+        let mut saved_tabs = session.tabs;
         let first_location = if saved_tabs.is_empty() {
             home.join("Desktop")
         } else {
@@ -514,6 +523,7 @@ impl FileBrowser {
         cx.subscribe(&file_search, |this, _, _: &search_input::Changed, cx| {
             let query = this.file_search.read(cx).text().to_owned();
             if query != this.tabs[this.active_tab].query {
+                this.tabs[this.active_tab].remember_position(cx);
                 this.tabs[this.active_tab].query = query;
                 this.refresh_tab(this.active_tab, cx);
             }
@@ -531,9 +541,14 @@ impl FileBrowser {
         // Subscribe before listing so a mount during startup also refreshes.
         let (volume_observer, mut volumes_changed) = system::VolumeObserver::new();
         let volume_watch = cx.spawn(async move |this, cx| {
-            while volumes_changed.next().await.is_some() {
+            while let Some(removed) = volumes_changed.next().await {
                 if this
-                    .update(cx, |this, cx| this.refresh_volumes(cx))
+                    .update(cx, |this, cx| {
+                        if let Some(volume) = removed {
+                            this.disconnected(&volume, cx);
+                        }
+                        this.refresh_volumes(cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -576,7 +591,7 @@ impl FileBrowser {
             index,
             index_progress: progress,
             _index_watch: watch,
-            volumes: listed_volumes(),
+            volumes: Vec::new(),
             _volume_observer: volume_observer,
             _volume_watch: volume_watch,
             watcher,
@@ -587,11 +602,17 @@ impl FileBrowser {
             settings,
             settings_path: storage::settings_path(&home),
             session_path: storage::session_path(&home),
-            recent: classify_recent(session.recent),
+            recent: Vec::new(),
             window_frame: session.window,
             _session_hooks: Vec::new(),
-            folder_index: None,
-            folder_build: None,
+            folder_indexes: HashMap::new(),
+            folder_builds: HashMap::new(),
+            reads: HashMap::new(),
+            ejecting: HashSet::new(),
+            writes: HashMap::new(),
+            trashing: HashSet::new(),
+            volume_request: 0,
+            opening: None,
             menu_recent: Vec::new(),
             folders: folder_cache::FolderCache::new(),
             path_children: None,
@@ -602,7 +623,7 @@ impl FileBrowser {
                 id: 0,
                 location: first_location,
                 query: String::new(),
-                request: 0,
+                search_job: None,
                 search_revision: 0,
                 loading: false,
                 list,
@@ -638,8 +659,17 @@ impl FileBrowser {
             search: ui::Reveal::new(false),
             file_search,
         };
-        browser.refresh_tab(0, cx);
-        browser.sync_watched();
+        browser.refresh_volumes(cx);
+        browser.recent = session
+            .recent
+            .into_iter()
+            .take(storage::RECENT_LIMIT)
+            .map(|path| {
+                let icon = native_icons::FileIcon::classify(&path, None);
+                (path, icon)
+            })
+            .collect();
+        browser.refresh_recent(cx);
         browser.watch_for_updates(cx);
         for location in saved_tabs {
             let list = file_list_view(Rc::from([]), browser.settings.view, window, cx);
@@ -647,7 +677,7 @@ impl FileBrowser {
                 id: browser.next_tab_id,
                 location,
                 query: String::new(),
-                request: 0,
+                search_job: None,
                 search_revision: 0,
                 loading: false,
                 list,
@@ -656,7 +686,6 @@ impl FileBrowser {
                 reveal: Vec::new(),
             });
             browser.next_tab_id += 1;
-            browser.refresh_tab(browser.tabs.len() - 1, cx);
         }
         browser.active_tab = session.active_tab.min(browser.tabs.len() - 1);
         for saved in &session.groups {
@@ -676,6 +705,13 @@ impl FileBrowser {
                 browser.next_tab_id += 1;
             }
         }
+        // Register the full restored set once. Start the active folder first.
+        browser.refresh_tab(browser.active_tab, cx);
+        for index in 0..browser.tabs.len() {
+            if index != browser.active_tab {
+                browser.refresh_tab(index, cx);
+            }
+        }
         browser._session_hooks = vec![
             cx.observe_window_bounds(window, |this, window, _| {
                 this.window_frame = window_frame(window);
@@ -690,10 +726,106 @@ impl FileBrowser {
         // here too; quitting with ⌘Q is covered by `on_app_quit`.
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |this, _| this.save_session());
-            true
+            this.update(cx, |this, cx| {
+                if !this.can_close(cx) {
+                    return false;
+                }
+                this.save_session();
+                true
+            })
+            .unwrap_or(true)
+        });
+        let this = cx.entity().downgrade();
+        cx.on_quit_requested(move |cx| {
+            this.update(cx, |this, cx| this.can_close(cx))
+                .unwrap_or(true)
         });
         browser
+    }
+
+    // Short file operations run outside the transfers panel. Keep their
+    // folders busy until the worker has finished, including on failure.
+    fn begin_write(
+        &mut self,
+        folders: impl IntoIterator<Item = PathBuf>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<HashSet<PathBuf>> {
+        let folders: HashSet<_> = folders.into_iter().collect();
+        if self
+            .ejecting
+            .iter()
+            .any(|volume| folders.iter().any(|folder| folder.starts_with(volume)))
+        {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                "Disk Is Being Ejected",
+                Some("Wait for the disk to finish ejecting before trying again."),
+                &["OK"],
+                cx,
+            ));
+            return None;
+        }
+        for path in &folders {
+            *self.writes.entry(path.clone()).or_default() += 1;
+        }
+        Some(folders)
+    }
+
+    fn end_write(&mut self, folders: HashSet<PathBuf>) {
+        for path in folders {
+            if let Some(count) = self.writes.get_mut(&path) {
+                *count -= 1;
+                if *count == 0 {
+                    self.writes.remove(&path);
+                }
+            }
+        }
+    }
+
+    fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reverting || !self.writes.is_empty() {
+            ui::beep();
+            return false;
+        }
+        if self.transfers.active() {
+            self.transfers.open = true;
+            cx.notify();
+            ui::beep();
+            return false;
+        }
+        true
+    }
+
+    fn refresh_recent(&self, cx: &mut Context<Self>) {
+        for (path, _) in &self.recent {
+            let path = path.clone();
+            let worker = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let (path, result) = worker
+                    .spawn(async move {
+                        let result = std::fs::symlink_metadata(&path)
+                            .map(|meta| native_icons::FileIcon::classify(&path, Some(&meta)));
+                        (path, result)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(icon) => {
+                            if let Some(item) = this.recent.iter_mut().find(|(p, _)| *p == path) {
+                                item.1 = icon;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            this.recent.retain(|(p, _)| *p != path)
+                        }
+                        Err(_) => return,
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Saves the window, tabs, zoom, sidebar, and recent items for next launch.
@@ -731,7 +863,7 @@ impl FileBrowser {
                     .iter()
                     .find(|(known, _)| *known == path)
                     .map(|(_, icon)| icon.clone())
-                    .unwrap_or_else(|| classify(&path));
+                    .unwrap_or_else(|| native_icons::FileIcon::classify(&path, None));
                 (path, icon)
             })
             .collect();
@@ -740,15 +872,7 @@ impl FileBrowser {
 
     /// Opens a recent item, or drops it if it no longer exists.
     fn open_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if path.exists() {
-            // Opening from Recent keeps the list's order, so the item does not
-            // jump away from under the pointer.
-            self.open_without_remembering(&[path], window, cx);
-        } else {
-            self.recent.retain(|(item, _)| *item != path);
-            self.save_session();
-            cx.notify();
-        }
+        self.resolve_open(vec![path], false, None, window, cx);
     }
 
     fn refresh_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
@@ -764,9 +888,6 @@ impl FileBrowser {
         }
     }
 
-    /// Flips hidden-file visibility, saves it, and updates every tab in place,
-    /// keeping scroll and selection. The command menu stays open so its
-    /// checkbox shows the new state.
     /// Plays a file-action sound unless the user muted them.
     fn play(&self, sound: ui::Sound) {
         if !self.settings.mute_sounds {
@@ -813,36 +934,32 @@ impl FileBrowser {
                 Some(location.to_path_buf()),
             ));
         }
-        if let Some(index) = &self.folder_index
-            && index.folder() == location
-        {
+        if let Some(index) = self.folder_indexes.get(location) {
             return Some(SearchSource::Folder(index.clone()));
         }
-        if self
-            .folder_build
-            .as_ref()
-            .is_none_or(|build| build.folder != location)
-        {
-            self.folder_build = Some(self.build_folder_index(location.to_path_buf(), cx));
-        }
+        self.folder_builds
+            .entry(location.to_owned())
+            .or_insert_with(|| {
+                Self::build_folder_index(location.to_owned(), self.home.clone(), cx)
+            });
         None
     }
 
-    fn build_folder_index(&mut self, folder: PathBuf, cx: &mut Context<Self>) -> FolderBuild {
+    fn build_folder_index(folder: PathBuf, home: PathBuf, cx: &mut Context<Self>) -> SearchJob {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (flag, home, path) = (cancelled.clone(), self.home.clone(), folder.clone());
+        let flag = cancelled.clone();
         let worker = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
             let built = worker
-                .spawn(async move { search_index::FolderIndex::build(&path, &home, &flag) })
+                .spawn(async move { search_index::FolderIndex::build(&folder, &home, &flag) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(built) = built else {
                     return;
                 };
                 let folder = built.folder().to_path_buf();
-                this.folder_build = None;
-                this.folder_index = Some(Arc::new(built));
+                this.folder_builds.remove(&folder);
+                this.folder_indexes.insert(folder.clone(), Arc::new(built));
                 for tab in 0..this.tabs.len() {
                     if !this.tabs[tab].query.trim().is_empty() && this.tabs[tab].location == folder
                     {
@@ -851,8 +968,7 @@ impl FileBrowser {
                 }
             });
         });
-        FolderBuild {
-            folder,
+        SearchJob {
             cancelled,
             _task: task,
         }
@@ -868,20 +984,8 @@ impl FileBrowser {
                     .iter()
                     .any(|tab| !tab.query.trim().is_empty() && tab.location == folder)
         };
-        if self
-            .folder_index
-            .as_ref()
-            .is_some_and(|index| !in_use(index.folder()))
-        {
-            self.folder_index = None;
-        }
-        if self
-            .folder_build
-            .as_ref()
-            .is_some_and(|build| !in_use(&build.folder))
-        {
-            self.folder_build = None;
-        }
+        self.folder_indexes.retain(|path, _| in_use(path));
+        self.folder_builds.retain(|path, _| in_use(path));
     }
 
     /// Switches between searching the current folder and every indexed folder.
@@ -1088,12 +1192,43 @@ impl FileBrowser {
             .map(|tab| tab.location.clone())
             .chain([PathBuf::from("/Volumes")])
             .collect();
-        self.watcher.watch(folders);
+        self.reads.retain(|path, _| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.location == *path && tab.query.trim().is_empty())
+        });
+        self.watcher.watch(
+            folders
+                .into_iter()
+                .filter(|path| !self.ejecting.iter().any(|v| path.starts_with(v)))
+                .collect(),
+        );
     }
 
     fn refresh_volumes(&mut self, cx: &mut Context<Self>) {
-        self.volumes = listed_volumes();
-        cx.notify();
+        self.volume_request += 1;
+        let request = self.volume_request;
+        let worker = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let volumes = worker.spawn(async { listed_volumes() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.volume_request != request || volumes.is_empty() {
+                    return;
+                }
+                let removed: Vec<_> = this
+                    .volumes
+                    .iter()
+                    .filter(|(old, _)| !volumes.iter().any(|(new, _)| old.path == new.path))
+                    .map(|(old, _)| old.path.clone())
+                    .collect();
+                for path in removed {
+                    this.disconnected(&path, cx);
+                }
+                this.volumes = volumes;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Another app changed shown folders: re-read the visible tab in place,
@@ -1159,6 +1294,8 @@ impl FileBrowser {
             let current = &self.tabs[tab];
             if !current.loading
                 && !current.query.trim().is_empty()
+                && (self.settings.search_scope == storage::SearchScope::Indexed
+                    || self.index.covers(&current.location))
                 && current.search_revision != self.index_progress.revision
             {
                 self.refresh_tab_inner(tab, true, cx);
@@ -1166,158 +1303,221 @@ impl FileBrowser {
         }
     }
 
-    /// Loads the tab's folder or search results. A cached folder shows at once
-    /// and is re-read in the background; otherwise the previous rows stay up,
-    /// under the loading bar, until the new ones arrive. `quiet` refreshes a
-    /// search in place for a newer index snapshot.
-    fn refresh_tab_inner(&mut self, tab_index: usize, quiet: bool, cx: &mut Context<Self>) {
-        // Every change of a tab's folder or search passes through here.
+    fn refresh_tab_inner(&mut self, index: usize, quiet: bool, cx: &mut Context<Self>) {
         self.sync_watched();
-        let tab = &mut self.tabs[tab_index];
-        tab.request += 1;
-        tab.search_revision = self.index_progress.revision;
-        tab.loading = true;
-        let id = tab.id;
-        let request = tab.request;
-        let query = tab.query.clone();
-        let is_search = !query.trim().is_empty();
+        self.release_folder_index();
+        let tab = &mut self.tabs[index];
         let location = tab.location.clone();
-        if is_search || tab.reveal.first().and_then(|path| path.parent()) != Some(&location) {
+        if self
+            .ejecting
+            .iter()
+            .any(|volume| location.starts_with(volume))
+        {
+            tab.search_job = None;
+            tab.list.update(cx, |list, cx| list.start_loading(cx));
+            return;
+        }
+        let query = tab.query.clone();
+        let searching = !query.trim().is_empty();
+        if searching || tab.reveal.first().and_then(|path| path.parent()) != Some(&location) {
             tab.reveal.clear();
         }
-        let mut in_place = quiet;
-        if !is_search && let Some(entries) = self.folders.get(&location) {
-            let entries = self.visible(entries, false);
-            let tab = &mut self.tabs[tab_index];
-            tab.list.update(cx, |list, cx| {
-                if quiet {
-                    list.reconcile_entries(entries, "This folder is empty", cx);
-                } else {
+        tab.search_job = None;
+        tab.search_revision = self.index_progress.revision;
+        let id = tab.id;
+        tab.loading = true;
+        if !quiet {
+            tab.live = LiveRefresh::default();
+            let cached = (!searching).then(|| self.folders.get(&location)).flatten();
+            let entries = cached.map(|entries| self.visible(entries, false));
+            let tab = &mut self.tabs[index];
+            tab.list.update(cx, |list, cx| match entries {
+                Some(entries) => {
                     list.set_entries(entries, cx);
+                    if let Some(position) = tab.history.take_position() {
+                        list.restore(position, cx);
+                    }
                 }
+                None => list.start_loading(cx),
             });
-            in_place = true;
         }
-        if !in_place {
-            self.tabs[tab_index]
-                .list
-                .update(cx, |list, cx| list.start_loading(cx));
-        }
-        self.release_folder_index();
-        let source = if is_search {
-            match self.search_source(&location, cx) {
-                Some(source) => Some(source),
-                // The folder is being indexed; its searches rerun when ready.
-                None => return,
+        cx.notify();
+        if !searching {
+            if let Some(read) = self.reads.get_mut(&location) {
+                read.refresh_again |= quiet;
+            } else {
+                self.read_folder(location, cx);
             }
-        } else {
-            None
+            return;
+        }
+        let Some(source) = self.search_source(&location, cx) else {
+            return;
         };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
         let worker = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            if is_search {
-                worker.timer(Duration::from_millis(120)).await;
-            }
-            let current = this
-                .update(cx, |this, _| {
-                    this.tabs
-                        .iter()
-                        .any(|tab| tab.id == id && tab.request == request)
-                })
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
-            let folder = location.clone();
+        let task = cx.spawn(async move |this, cx| {
+            worker.timer(Duration::from_millis(120)).await;
             let result = worker
                 .spawn(async move {
                     match source {
-                        Some(SearchSource::Index(index, scope)) => index
-                            .search(&query, scope.as_deref())
-                            .map(file_list::entries_for_paths),
-                        Some(SearchSource::Folder(index)) => {
-                            index.search(&query).map(file_list::entries_for_paths)
-                        }
-                        None => file_list::read_directory(&folder),
+                        SearchSource::Index(index, scope) => index.search(&query, scope.as_deref()),
+                        SearchSource::Folder(index) => index.search(&query),
                     }
+                    .and_then(|paths| file_list::read_entries(paths, &flag))
                 })
-                .await
-                .map(Rc::<[FileEntry]>::from);
+                .await;
             let _ = this.update(cx, |this, cx| {
-                if !is_search && let Ok(entries) = &result {
-                    this.folders.insert(location, entries.clone());
-                }
-                // The cache keeps every entry, so toggling hidden files never re-reads.
-                let result = result.map(|entries| this.visible(entries, is_search));
-                let Some(index) = this
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.id == id && tab.request == request)
-                else {
+                let Some(index) = this.tabs.iter().position(|tab| tab.id == id) else {
                     return;
                 };
-                // The folder was moved or deleted: go to the nearest folder
-                // that still exists, as Finder does.
-                if !is_search && result.is_err() && !this.tabs[index].location.is_dir() {
-                    let tab = &mut this.tabs[index];
-                    let nearest = watcher::nearest_existing(&tab.location);
-                    tab.history.visit(&mut tab.location, nearest);
-                    this.refresh_tab(index, cx);
-                    return;
-                }
+                let result = result.map(|entries| this.visible(entries.into(), true));
                 let tab = &mut this.tabs[index];
+                tab.search_job = None;
                 tab.loading = false;
-                let reveal = std::mem::take(&mut tab.reveal);
-                let empty_message = if is_search {
-                    "No matching files"
-                } else {
-                    "This folder is empty"
-                };
-                let stale = is_search && tab.search_revision != this.index_progress.revision;
-                tab.list.update(cx, |list, cx| {
-                    match result {
-                        Ok(entries) if in_place && reveal.is_empty() => {
-                            list.reconcile_entries(entries, empty_message, cx)
+                tab.list.update(cx, |list, cx| match result {
+                    Ok(entries) if quiet => {
+                        list.reconcile_entries(entries, "No matching files", cx)
+                    }
+                    Ok(entries) => {
+                        let empty = entries.is_empty();
+                        list.set_entries(entries, cx);
+                        if empty {
+                            list.set_message(Some("No matching files".into()), cx);
                         }
-                        Ok(entries) => {
-                            let empty = entries.is_empty();
-                            if is_search {
-                                list.set_search_entries(entries, cx);
-                            } else {
-                                list.set_entries(entries, cx);
+                    }
+                    Err(error) => list.set_error(&error, cx),
+                });
+                this.refresh_stale_searches(cx);
+                let index = this.index.clone();
+                this.search_trim = Some(cx.background_executor().spawn(async move {
+                    worker.timer(Duration::from_secs(60)).await;
+                    index.trim_if_idle(Duration::from_secs(30));
+                }));
+                cx.notify();
+            });
+        });
+        self.tabs[index].search_job = Some(SearchJob {
+            cancelled,
+            _task: task,
+        });
+    }
+
+    fn read_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.reads.insert(
+            folder.clone(),
+            FolderRead {
+                cancelled: cancelled.clone(),
+                refresh_again: false,
+            },
+        );
+        let worker = cx.background_executor().clone();
+        let path = folder.clone();
+        let flag = cancelled.clone();
+        let (send, preview) = futures::channel::oneshot::channel();
+        let read = worker.spawn(async move {
+            let result = file_list::read_directory(&path, &flag, |rows| {
+                let _ = send.send(rows);
+            });
+            let nearest = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<std::io::Error>())
+                .filter(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                })
+                .map(|_| watcher::nearest_existing(&path))
+                .filter(|nearest| *nearest != path);
+            (result, nearest)
+        });
+        cx.spawn(async move |this, cx| {
+            // Avoid flashing a partial listing when the read finishes quickly.
+            let (result, nearest) = {
+                let preview = async {
+                    worker.timer(Duration::from_millis(150)).await;
+                    if let Ok(rows) = preview.await {
+                        let _ = this.update(cx, |this, cx| {
+                            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                                return;
                             }
-                            if empty {
-                                list.set_message(Some(empty_message.into()), cx);
+                            let rows = this.visible(rows.into(), false);
+                            for tab in &this.tabs {
+                                if tab.location == folder
+                                    && tab.query.trim().is_empty()
+                                    && tab.loading
+                                    && !tab.history.restoring()
+                                {
+                                    tab.list
+                                        .update(cx, |list, cx| list.preview(rows.clone(), cx));
+                                }
+                            }
+                        });
+                    }
+                };
+                futures::pin_mut!(preview);
+                match futures::future::select(read, preview).await {
+                    futures::future::Either::Left((result, _)) => result,
+                    futures::future::Either::Right(((), read)) => read.await,
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let Some(read) = this.reads.remove(&folder) else {
+                    return;
+                };
+                if result.is_err() {
+                    this.folders.remove(&folder);
+                }
+                let result = result.map(|entries| {
+                    let entries: Rc<[FileEntry]> = entries.into();
+                    if !read.refresh_again {
+                        this.folders.insert(folder.clone(), entries.clone());
+                    }
+                    this.visible(entries, false)
+                });
+                let mut again = false;
+                for i in 0..this.tabs.len() {
+                    let tab = &mut this.tabs[i];
+                    if tab.location != folder || !tab.query.trim().is_empty() || !tab.loading {
+                        continue;
+                    }
+                    if let Some(nearest) = &nearest {
+                        tab.history.recover(&mut tab.location, nearest);
+                        this.refresh_tab(i, cx);
+                        continue;
+                    }
+                    tab.loading = read.refresh_again;
+                    again |= read.refresh_again;
+                    let reveal = std::mem::take(&mut tab.reveal);
+                    let position = tab.history.take_position();
+                    tab.list.update(cx, |list, cx| match &result {
+                        Ok(entries) => {
+                            list.reconcile_entries(entries.clone(), "This folder is empty", cx);
+                            if !reveal.is_empty() {
+                                list.reveal_paths(&reveal, cx);
+                            } else if let Some(position) = position {
+                                list.restore(position, cx);
                             }
                         }
                         Err(error) => {
-                            if !(quiet && is_search) {
-                                list.set_entries(Rc::from([]), cx);
-                            }
-                            list.set_error(&error, cx);
+                            list.set_entries(Rc::from([]), cx);
+                            list.set_error(error, cx);
                         }
-                    }
-                    if !reveal.is_empty() {
-                        list.reveal_paths(&reveal, cx);
-                    }
-                });
-                if stale {
-                    // The index moved on while this search ran; catch up now.
-                    this.refresh_stale_searches(cx);
+                    });
                 }
-                if is_search {
-                    let index = this.index.clone();
-                    let worker = cx.background_executor().clone();
-                    this.search_trim = Some(cx.background_executor().spawn(async move {
-                        worker.timer(Duration::from_secs(60)).await;
-                        index.trim_if_idle(Duration::from_secs(30));
-                    }));
+                if again {
+                    this.read_folder(folder, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 
     fn sync_search(&mut self, cx: &mut Context<Self>) {
@@ -1595,9 +1795,9 @@ impl FileBrowser {
                 paths.iter().take(quick_look::LIMIT).cloned().collect(),
                 cx.foreground_executor(),
             ),
-            Request::Trash(paths) => self.trash(paths.clone(), cx),
+            Request::Trash(paths) => self.trash(paths.clone(), window, cx),
             Request::CopyPath(paths) => self.copy_paths(paths, cx),
-            Request::NewFolder => self.new_folder(list.clone(), window, cx),
+            Request::NewFolder => self.create_item(list, file_ops::NewItem::Folder, window, cx),
             Request::Rename { from, name } => self.rename(from, name, window, cx),
             Request::Drop { paths, into } => {
                 let tab = self.tabs.iter().find(|tab| tab.list == *list);
@@ -1630,8 +1830,9 @@ impl FileBrowser {
                 let menu = ContextMenu::new(
                     *position,
                     paths.clone(),
-                    paths.len() == 1 && file_list::is_package(&paths[0]),
+                    paths.len() == 1 && list.read(cx).package(&paths[0]),
                     !system::pasted_files().is_empty(),
+                    self.current_folder().is_some(),
                     None,
                 );
                 self.show_context_menu(menu, window, cx);
@@ -1675,7 +1876,7 @@ impl FileBrowser {
             }
             FileAction::Eject => {
                 if let Some(path) = menu.paths.first() {
-                    self.eject(path.clone(), cx);
+                    self.eject(path.clone(), window, cx);
                 }
             }
             FileAction::RemoveFromRecent => {
@@ -1693,10 +1894,26 @@ impl FileBrowser {
             }
             FileAction::Duplicate => self.duplicate(menu.paths, cx),
             FileAction::GetInfo => self.show_file_info(menu.paths, menu.package, window, cx),
-            FileAction::Compress | FileAction::MakeAlias => {
-                self.create_file_outputs(action, menu.paths, window, cx)
-            }
+            FileAction::Compress => self.create_file_outputs(
+                action.label(),
+                menu.paths,
+                window,
+                cx,
+                |paths, created| file_ops::compress(paths).map(|archive| created.push(archive)),
+            ),
+            FileAction::MakeAlias => self.create_file_outputs(
+                action.label(),
+                menu.paths,
+                window,
+                cx,
+                |paths, created| {
+                    paths.iter().try_for_each(|path| {
+                        file_ops::make_alias(path).map(|alias| created.push(alias))
+                    })
+                },
+            ),
             FileAction::OpenWith
+            | FileAction::Convert
             | FileAction::Share
             | FileAction::Tags
             | FileAction::QuickActions
@@ -1705,8 +1922,9 @@ impl FileBrowser {
             FileAction::CopyPath => self.copy_paths(&targets, cx),
             FileAction::Paste => self.paste(file_ops::Transfer::Copy, cx),
             FileAction::ShowInFinder => system::show_in_finder(&targets),
-            FileAction::Trash => self.trash(menu.paths, cx),
-            FileAction::NewFolder => self.new_folder(list, window, cx),
+            FileAction::Trash => self.trash(menu.paths, window, cx),
+            FileAction::NewFolder => self.create_item(&list, file_ops::NewItem::Folder, window, cx),
+            FileAction::NewFile => self.create_item(&list, file_ops::NewItem::File, window, cx),
         }
         cx.notify();
     }
@@ -1733,39 +1951,46 @@ impl FileBrowser {
         .detach();
     }
 
-    fn create_file_outputs(
+    /// Runs `create` off the UI thread on `paths`, then shows the items it
+    /// added to its list, even if it failed partway, and records them for undo.
+    pub(crate) fn create_file_outputs(
         &mut self,
-        action: FileAction,
+        title: &'static str,
         paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        create: impl FnOnce(&[PathBuf], &mut Vec<PathBuf>) -> anyhow::Result<()> + Send + 'static,
     ) {
+        let Some(writes) = self.begin_write(
+            paths
+                .iter()
+                .filter_map(|path| path.parent().map(Path::to_owned)),
+            window,
+            cx,
+        ) else {
+            return;
+        };
         let worker = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (created, error) = worker
+            let (folders, change, error) = worker
                 .spawn(async move {
                     let mut created = Vec::new();
-                    let result = if action == FileAction::Compress {
-                        file_ops::compress(&paths).map(|path| created.push(path))
-                    } else {
-                        paths.iter().try_for_each(|path| {
-                            file_ops::make_alias(path).map(|alias| created.push(alias))
-                        })
-                    };
-                    (created, result.err())
+                    let error = create(&paths, &mut created).err();
+                    let folders: Vec<_> = created
+                        .iter()
+                        .filter_map(|path| path.parent().map(Path::to_path_buf))
+                        .collect();
+                    let change =
+                        undo::Change::new(created.into_iter().map(undo::Step::Placed).collect());
+                    (folders, change, error)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let folders: Vec<_> = created
-                    .iter()
-                    .filter_map(|path| path.parent().map(Path::to_path_buf))
-                    .collect();
-                this.undo.record(undo::Change::new(
-                    created.into_iter().map(undo::Step::Placed).collect(),
-                ));
+                this.end_write(writes);
+                this.undo.record(change);
                 this.refresh_folders(&folders, cx);
                 if let Some(error) = error {
-                    show_file_action_error(action.label(), &error, window, cx);
+                    show_file_action_error(title, &error, window, cx);
                 }
             });
         })
@@ -1822,8 +2047,19 @@ impl FileBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let folder = path.is_dir();
-        let menu = ContextMenu::new(position, vec![path], false, false, Some((place, folder)));
+        let folder = place != sidebar::Place::Recent
+            || self
+                .recent
+                .iter()
+                .any(|(p, icon)| *p == path && icon.is_dir);
+        let menu = ContextMenu::new(
+            position,
+            vec![path],
+            false,
+            false,
+            false,
+            Some((place, folder)),
+        );
         self.show_context_menu(menu, window, cx);
     }
 
@@ -1833,6 +2069,7 @@ impl FileBrowser {
         };
         self.focus_list(window, cx);
         self.remember_recent(&menu.paths);
+        self.refresh_recent(cx);
         let worker = cx.background_executor().clone();
         cx.spawn(async move |_, _| {
             let result = worker
@@ -1861,98 +2098,181 @@ impl FileBrowser {
     /// The folder new items go into, or `None` while showing search results.
     fn current_folder(&self) -> Option<PathBuf> {
         let tab = &self.tabs[self.active_tab];
-        tab.query.trim().is_empty().then(|| tab.location.clone())
+        (tab.query.trim().is_empty() && !self.ejecting.iter().any(|v| tab.location.starts_with(v)))
+            .then(|| tab.location.clone())
     }
 
     /// Moves `paths` to the Trash. Their rows disappear at once; listings and
     /// searches that showed them refresh once macOS is done.
-    fn trash(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            tab.list
-                .update(cx, |list, cx| list.remove_paths(&paths, cx));
+    fn trash(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Rows stay selectable until macOS confirms the move. Don't submit
+        // the same file again while a slow disk is handling the first request.
+        if paths.iter().any(|path| self.trashing.contains(path)) {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                "Move to Trash in Progress",
+                Some("One or more selected items are already being moved to the Trash."),
+                &["OK"],
+                cx,
+            ));
+            return;
         }
+        let Some(writes) = self.begin_write(
+            paths.iter().filter_map(|p| p.parent().map(Path::to_owned)),
+            window,
+            cx,
+        ) else {
+            return;
+        };
+        self.trashing.extend(paths.iter().cloned());
         let worker = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let folders: Vec<PathBuf> = paths
-                .iter()
-                .filter_map(|path| path.parent().map(Path::to_path_buf))
-                .collect();
-            let (trashed, error) = worker.spawn(async move { file_ops::trash(&paths) }).await;
-            let _ = this.update(cx, |this, cx| {
-                if !trashed.is_empty() {
+        cx.spawn_in(window, async move |this, cx| {
+            let (paths, removed, change, error) = worker
+                .spawn(async move {
+                    let (trashed, error) = file_ops::trash(&paths);
+                    let removed: HashSet<_> =
+                        trashed.iter().map(|item| item.original.clone()).collect();
+                    (paths, removed, undo::Change::trashed(trashed), error)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for path in paths {
+                    this.trashing.remove(&path);
+                }
+                let folders: Vec<_> = writes.iter().cloned().collect();
+                this.end_write(writes);
+                if !removed.is_empty() {
+                    for tab in &this.tabs {
+                        tab.list
+                            .update(cx, |list, cx| list.remove_paths(&removed, cx));
+                    }
                     this.play(ui::Sound::Trash);
+                    this.undo.record(change);
+                    this.refresh_folders(&folders, cx);
                 }
-                this.undo.record(undo::Change::trashed(trashed));
                 if let Some(error) = error {
-                    eprintln!("{error:#}");
-                    ui::beep();
+                    show_file_action_error("Couldn’t Move to Trash", &error, window, cx);
                 }
-                this.refresh_folders(&folders, cx);
             });
         })
         .detach();
     }
 
     fn rename(&mut self, from: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let to = match file_ops::rename(from, name) {
-            Ok(to) => to,
-            Err(error) => {
-                show_file_action_error("Couldn’t Rename Item", &error, window, cx);
-                return;
-            }
+        let (from, name) = (from.to_owned(), name.to_owned());
+        let Some(writes) = self.begin_write([from.clone()], window, cx) else {
+            return;
         };
-        for tab in &self.tabs {
-            tab.list
-                .update(cx, |list, cx| list.apply_rename(from, to.clone(), cx));
-        }
-        self.retarget(from, &to);
-        self.undo.record(undo::Change::new(vec![undo::Step::Moved {
-            from: from.to_path_buf(),
-            to,
-        }]));
-        if let Some(folder) = from.parent() {
-            self.refresh_folders(&[folder.to_path_buf()], cx);
-        }
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = worker
+                .spawn(async move {
+                    let to = file_ops::rename(&from, &name)?;
+                    let change = undo::Change::new(vec![undo::Step::Moved {
+                        from: from.clone(),
+                        to: to.clone(),
+                    }]);
+                    let entry = FileEntry::read(to);
+                    anyhow::Ok((from, entry, change))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_write(writes);
+                match result {
+                    Ok((from, entry, change)) => {
+                        for tab in &this.tabs {
+                            tab.list
+                                .update(cx, |list, cx| list.apply_rename(&from, &entry, cx));
+                        }
+                        this.retarget(&from, &entry.path, cx);
+                        this.undo.record(change);
+                        if let Some(folder) = from.parent() {
+                            this.refresh_folders(&[folder.to_owned()], cx);
+                        }
+                    }
+                    Err(error) => {
+                        show_file_action_error("Couldn’t Rename Item", &error, window, cx)
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Points tabs, their history, and recent items inside `from` at `to`
     /// after a folder was renamed or moved.
-    fn retarget(&mut self, from: &Path, to: &Path) {
-        for tab in &mut self.tabs {
+    fn retarget(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let mut changed = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             if let Ok(rest) = tab.location.strip_prefix(from) {
-                tab.location = to.join(rest);
+                let location = to.join(rest);
+                tab.remember_position(cx);
+                tab.location = location;
+                changed.push(index);
             }
             tab.history.rename(from, to);
+        }
+        for index in changed {
+            self.refresh_tab(index, cx);
         }
         for (path, icon) in &mut self.recent {
             if let Ok(rest) = path.strip_prefix(from) {
                 *path = to.join(rest);
-                *icon = classify(path);
+                *icon = native_icons::FileIcon::classify(path, None);
             }
         }
     }
 
-    /// Creates a folder in the current folder and starts renaming it.
-    fn new_folder(&mut self, list: Entity<FileList>, window: &mut Window, cx: &mut Context<Self>) {
-        // Search results are not a folder to create in.
-        let Some(folder) = self.current_folder() else {
+    /// Creates an item in the list's folder and starts renaming it.
+    fn create_item(
+        &mut self,
+        list: &Entity<FileList>,
+        item: file_ops::NewItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.list == *list && tab.query.trim().is_empty())
+        else {
             ui::beep();
             return;
         };
-        match file_ops::new_folder(&folder) {
-            Ok(path) => {
-                list.update(cx, |list, cx| {
-                    list.insert_and_rename(path.clone(), window, cx)
-                });
-                self.undo
-                    .record(undo::Change::new(vec![undo::Step::Placed(path)]));
-                self.refresh_folders(&[folder], cx);
-            }
-            Err(error) => {
-                eprintln!("{error:#}");
-                ui::beep();
-            }
-        }
+        let folder = tab.location.clone();
+        let id = tab.id;
+        let Some(writes) = self.begin_write([folder.clone()], window, cx) else {
+            return;
+        };
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = worker
+                .spawn(async move {
+                    let path = item.create(&folder)?;
+                    let change = undo::Change::new(vec![undo::Step::Placed(path.clone())]);
+                    let entry = FileEntry::read(path);
+                    anyhow::Ok((folder, entry, change))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_write(writes);
+                match result {
+                    Ok((folder, entry, change)) => {
+                        let tab = &this.tabs[this.active_tab];
+                        if tab.id == id && tab.location == folder && tab.query.trim().is_empty() {
+                            tab.list
+                                .update(cx, |list, cx| list.insert_and_rename(entry, window, cx));
+                        }
+                        this.undo.record(change);
+                        this.refresh_folders(&[folder], cx);
+                    }
+                    Err(error) => {
+                        show_file_action_error("Couldn’t Create Item", &error, window, cx)
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Moves or copies dropped files into `folder`, as Finder would: a move on
@@ -2024,6 +2344,14 @@ impl FileBrowser {
         if items.is_empty() {
             return;
         }
+        if self.ejecting.iter().any(|volume| {
+            items
+                .iter()
+                .any(|item| item.source.starts_with(volume) || item.folder.starts_with(volume))
+        }) {
+            ui::beep();
+            return;
+        }
         let batch = self.transfers.start(items.clone());
         let worker = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -2052,9 +2380,9 @@ impl FileBrowser {
                         }
                     }
                 }
-                (placed, error)
+                (undo::Change::transferred(placed), error)
             });
-            let (placed, error) = loop {
+            let (change, error) = loop {
                 use futures::future::{Either, select};
 
                 match select(task, worker.timer(Duration::from_millis(100))).await {
@@ -2073,13 +2401,15 @@ impl FileBrowser {
                 this.transfers.finish(batch, error.is_some());
                 // Nothing moved, such as a drop where the items already are,
                 // stays silent.
-                if !placed.is_empty() {
+                if let Some(change) = &change {
                     this.play(ui::Sound::Move);
+                    for step in change.steps() {
+                        if let undo::Step::Moved { from, to } = step {
+                            this.retarget(from, to, cx);
+                        }
+                    }
                 }
-                for item in placed.iter().filter(|item| !item.copied) {
-                    this.retarget(&item.from, &item.to);
-                }
-                this.undo.record(undo::Change::transferred(placed));
+                this.undo.record(change);
                 if let Some(error) = error {
                     eprintln!("{error:#}");
                     ui::beep();
@@ -2092,10 +2422,21 @@ impl FileBrowser {
     }
 
     /// Undoes (or redoes) the latest file change off the UI thread. One runs
-    /// at a time; with nothing to revert it plays the alert.
-    fn revert(&mut self, undo: bool, cx: &mut Context<Self>) {
-        if self.reverting {
-            ui::beep();
+    /// at a time. An empty history uses the standard unavailable-action beep.
+    fn revert(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let title = if undo {
+            "Couldn’t Undo"
+        } else {
+            "Couldn’t Redo"
+        };
+        if self.reverting || !self.ejecting.is_empty() || !self.writes.is_empty() {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                title,
+                Some("Wait for the current file operation to finish, then try again."),
+                &["OK"],
+                cx,
+            ));
             return;
         }
         let change = if undo {
@@ -2110,9 +2451,9 @@ impl FileBrowser {
         self.reverting = true;
         let mut folders = change.folders();
         let worker = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (inverse, error) = worker.spawn(async move { change.revert() }).await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.reverting = false;
                 if let Some(inverse) = &inverse {
                     folders.extend(inverse.folders());
@@ -2120,7 +2461,7 @@ impl FileBrowser {
                     for step in inverse.steps() {
                         match step {
                             // The item now at `to` came from `from`.
-                            undo::Step::Moved { from, to } => this.retarget(from, to),
+                            undo::Step::Moved { from, to } => this.retarget(from, to, cx),
                             undo::Step::Trashed(_) => trashed = true,
                             undo::Step::Placed(_) => {}
                         }
@@ -2137,8 +2478,7 @@ impl FileBrowser {
                     this.undo.redone(inverse);
                 }
                 if let Some(error) = error {
-                    eprintln!("{error:#}");
-                    ui::beep();
+                    show_file_action_error(title, &error, window, cx);
                 }
                 this.refresh_folders(&folders, cx);
             });
@@ -2146,33 +2486,129 @@ impl FileBrowser {
         .detach();
     }
 
-    /// Ejects a volume off the UI thread. Tabs on it move to Desktop, as
-    /// Finder closes windows showing an ejected disk; if it is in use, it
-    /// stays mounted and the alert sounds.
-    fn eject(&mut self, volume: PathBuf, cx: &mut Context<Self>) {
+    fn suspend_volume(&mut self, volume: &Path, cx: &mut Context<Self>) {
+        self.opening = None;
+        self.menu_recent
+            .retain(|entry| !entry.path.starts_with(volume));
+        self.reads.retain(|path, _| !path.starts_with(volume));
+        self.folder_builds
+            .retain(|path, _| !path.starts_with(volume));
+        self.folder_indexes
+            .retain(|path, _| !path.starts_with(volume));
+        self.folders.forget_volume(volume);
+        self.path_children
+            .take_if(|(folder, _)| folder.starts_with(volume));
+        self.path_read
+            .take_if(|(folder, _)| folder.starts_with(volume));
+        self.context_menu
+            .take_if(|menu| menu.paths.iter().any(|p| p.starts_with(volume)));
+        for tab in &mut self.tabs {
+            if tab.location.starts_with(volume) {
+                tab.remember_position(cx);
+                tab.search_job = None;
+                tab.live = LiveRefresh::default();
+                tab.reveal.clear();
+                tab.list.update(cx, |list, cx| list.start_loading(cx));
+            }
+        }
+        quick_look::close_volume(volume, cx.foreground_executor());
+        native_icons::forget_volume(volume, cx);
+    }
+
+    fn disconnected(&mut self, volume: &Path, cx: &mut Context<Self>) {
+        if volume == Path::new("/") || !volume.is_absolute() {
+            return;
+        }
+        self.ejecting.remove(volume);
+        self.volumes.retain(|(v, _)| v.path != volume);
+        self.transfers.disconnected(volume);
+        self.suspend_volume(volume, cx);
+        self.undo.forget_volume(volume);
+        self.recent.retain(|(path, _)| !path.starts_with(volume));
+        let mut moved = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            tab.history.forget_subtree(volume);
+            if tab.location.starts_with(volume) {
+                tab.history.take_position();
+                tab.location = self.home.join("Desktop");
+                tab.query.clear();
+                moved.push(index);
+            }
+        }
+        if moved.contains(&self.active_tab) {
+            self.sync_search(cx);
+        }
+        for index in moved {
+            self.refresh_tab(index, cx);
+        }
+        self.sync_watched();
+        cx.notify();
+    }
+
+    fn eject(&mut self, volume: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ejecting.contains(&volume)
+            || !self
+                .volumes
+                .iter()
+                .any(|(v, _)| v.path == volume && v.ejectable)
+        {
+            return;
+        }
+        if self.transfers.uses_volume(&volume)
+            || self.reverting
+            || self.writes.keys().any(|path| path.starts_with(&volume))
+        {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                "Disk in Use",
+                Some("Wait for file operations to finish before ejecting this disk."),
+                &["OK"],
+                cx,
+            ));
+            return;
+        }
+        self.ejecting.insert(volume.clone());
+        self.suspend_volume(&volume, cx);
+        self.sync_watched();
+        cx.notify();
         let worker = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let path = volume.clone();
             let result = worker.spawn(async move { system::eject(&path) }).await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        let desktop = this.home.join("Desktop");
-                        for tab in 0..this.tabs.len() {
-                            if this.tabs[tab].location.starts_with(&volume) {
-                                this.tabs[tab].location = desktop.clone();
-                                this.tabs[tab].query.clear();
-                                this.refresh_tab(tab, cx);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("{error:#}");
-                        ui::beep();
-                    }
+            let prompt = this.update_in(cx, |this, window, cx| {
+                // The unmount notification may have already cleaned up.
+                if !this.ejecting.remove(&volume) {
+                    return None;
                 }
                 this.refresh_volumes(cx);
+                match result {
+                    Ok(()) => {
+                        this.disconnected(&volume, cx);
+                        None
+                    }
+                    Err(error) => {
+                        this.sync_watched();
+                        for index in 0..this.tabs.len() {
+                            if this.tabs[index].location.starts_with(&volume) {
+                                this.refresh_tab(index, cx);
+                            }
+                        }
+                        cx.notify();
+                        Some(window.prompt(
+                            PromptLevel::Warning,
+                            "Couldn’t Eject Disk",
+                            Some(&error.to_string()),
+                            &["Retry", "Cancel"],
+                            cx,
+                        ))
+                    }
+                }
             });
+            if let Ok(Some(prompt)) = prompt
+                && prompt.await == Ok(0)
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.eject(volume, window, cx));
+            }
         })
         .detach();
     }
@@ -2183,21 +2619,18 @@ impl FileBrowser {
     /// change inside it rebuilds it.
     fn refresh_folders(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
         for folder in folders {
+            // A read started before the write could put removed rows back.
+            self.reads.remove(folder);
             self.folders.remove(folder);
         }
-        let stale_index = self.folder_index.as_ref().is_some_and(|index| {
-            folders
-                .iter()
-                .any(|folder| folder.starts_with(index.folder()))
-        });
-        if stale_index {
-            self.folder_index = None;
-        }
+        let stale = |root: &Path| folders.iter().any(|folder| folder.starts_with(root));
+        self.folder_indexes.retain(|path, _| !stale(path));
+        self.folder_builds.retain(|path, _| !stale(path));
         for tab in 0..self.tabs.len() {
             let current = &self.tabs[tab];
             let searching = !current.query.trim().is_empty();
             if (!searching && folders.contains(&current.location))
-                || (searching && stale_index && !self.index.covers(&current.location))
+                || (searching && stale(&current.location) && !self.index.covers(&current.location))
             {
                 self.refresh_tab_inner(tab, true, cx);
             }
@@ -2232,13 +2665,21 @@ impl FileBrowser {
 
     /// Goes to `location` in the active tab, recording it in the tab's history.
     fn navigate(&mut self, location: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ejecting.iter().any(|v| location.starts_with(v)) {
+            return;
+        }
         let tab = &mut self.tabs[self.active_tab];
+        tab.remember_position(cx);
         tab.history.visit(&mut tab.location, location);
         self.show_location(window, cx);
     }
 
     fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[self.active_tab];
+        if !tab.history.can_go_back() {
+            return;
+        }
+        tab.remember_position(cx);
         if tab.history.go_back(&mut tab.location) {
             self.show_location(window, cx);
         }
@@ -2246,6 +2687,10 @@ impl FileBrowser {
 
     fn go_forward(&mut self, _: &GoForward, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[self.active_tab];
+        if !tab.history.can_go_forward() {
+            return;
+        }
+        tab.remember_position(cx);
         if tab.history.go_forward(&mut tab.location) {
             self.show_location(window, cx);
         }
@@ -2316,8 +2761,7 @@ impl FileBrowser {
 
     /// Browses into the first folder and opens files and packages in their apps.
     fn open_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        self.remember_recent(paths);
-        self.open_without_remembering(paths, window, cx);
+        self.resolve_open(paths.to_vec(), true, None, window, cx);
     }
 
     fn open_from_macos(
@@ -2330,60 +2774,158 @@ impl FileBrowser {
             file_viewer::Request::Open(paths) => (paths, false),
             file_viewer::Request::Reveal(paths) => (paths, true),
         };
-        let mut folders: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-        for path in paths {
-            let open_folder = !reveal && file_list::opens_as_folder(&path);
-            let folder = if open_folder {
-                path.as_path()
-            } else if let Some(parent) = path.parent() {
-                parent
-            } else {
-                continue;
-            };
-            if let Some((_, selection)) = folders.iter_mut().find(|(key, _)| key == folder) {
-                if !open_folder {
-                    selection.push(path);
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (folders, failure) = worker
+                .spawn(async move {
+                    let mut folders: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+                    let mut failure = None;
+                    for path in paths {
+                        let open_folder = if reveal {
+                            false
+                        } else {
+                            match file_list::opens_as_folder(&path) {
+                                Ok(folder) => folder,
+                                Err(error) => {
+                                    failure.get_or_insert(error);
+                                    continue;
+                                }
+                            }
+                        };
+                        let folder = if open_folder {
+                            path.as_path()
+                        } else if let Some(parent) = path.parent() {
+                            parent
+                        } else {
+                            continue;
+                        };
+                        if let Some((_, selection)) =
+                            folders.iter_mut().find(|(key, _)| key == folder)
+                        {
+                            if !open_folder {
+                                selection.push(path);
+                            }
+                        } else {
+                            folders.push((
+                                folder.to_owned(),
+                                (!open_folder).then_some(path).into_iter().collect(),
+                            ));
+                        }
+                    }
+                    (folders, failure)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(error) = failure {
+                    show_file_action_error("Couldn’t Open Item", &error, window, cx);
                 }
-            } else {
-                folders.push((
-                    folder.to_path_buf(),
-                    (!open_folder).then_some(path).into_iter().collect(),
-                ));
-            }
-        }
-        if folders.is_empty() {
-            return;
-        }
-
-        for (index, (folder, selection)) in folders.into_iter().enumerate() {
-            if index == 0 {
-                self.navigate(folder, window, cx);
-            } else {
-                self.open_tab(folder, window, cx);
-            }
-            self.tabs[self.active_tab].reveal = selection;
-        }
-        window.activate_window();
-        cx.activate(true);
+                for (index, (folder, selection)) in folders.into_iter().enumerate() {
+                    if this.ejecting.iter().any(|v| folder.starts_with(v)) {
+                        continue;
+                    }
+                    if index == 0 {
+                        this.navigate(folder, window, cx);
+                    } else {
+                        this.open_tab(folder, window, cx);
+                    }
+                    this.tabs[this.active_tab].reveal = selection;
+                }
+                window.activate_window();
+                cx.activate(true);
+            });
+        })
+        .detach();
     }
 
-    fn open_without_remembering(
+    // A slow package or symlink lookup must not navigate a different tab
+    // after the user moves on. New opens supersede pending lookups.
+    fn resolve_open(
         &mut self,
-        paths: &[PathBuf],
+        paths: Vec<PathBuf>,
+        remember: bool,
+        fallback: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut folder = None;
-        for path in paths {
-            if file_list::opens_as_folder(path) {
-                folder.get_or_insert_with(|| path.clone());
-            } else {
-                cx.open_with_system(path);
-            }
-        }
-        if let Some(folder) = folder {
-            self.navigate(folder, window, cx);
-        }
+        let worker = cx.background_executor().clone();
+        let active = &self.tabs[self.active_tab];
+        let (id, location, query) = (active.id, active.location.clone(), active.query.clone());
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let (resolved, missing, failure) = worker
+                .spawn(async move {
+                    let mut missing = Vec::new();
+                    let mut resolved = Vec::new();
+                    let mut failure = None;
+                    let is_missing = |error: &anyhow::Error| {
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    };
+                    for mut path in paths {
+                        let mut result = file_list::opens_as_folder(&path);
+                        if result.as_ref().is_err_and(is_missing)
+                            && let Some(other) = &fallback
+                        {
+                            path = other.clone();
+                            result = file_list::opens_as_folder(&path);
+                        }
+                        match result {
+                            Ok(folder) => {
+                                let icon = classify(&path);
+                                resolved.push((path, folder, icon));
+                            }
+                            Err(error) => {
+                                if is_missing(&error) {
+                                    missing.push(path);
+                                }
+                                failure.get_or_insert(error);
+                            }
+                        }
+                    }
+                    (resolved, missing, failure)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let tab = &this.tabs[this.active_tab];
+                if tab.id != id || tab.location != location || tab.query != query {
+                    return;
+                }
+                if !missing.is_empty() {
+                    this.recent.retain(|(path, _)| !missing.contains(path));
+                    this.save_session();
+                }
+                if let Some(error) = failure {
+                    show_file_action_error("Couldn’t Open Item", &error, window, cx);
+                }
+                if resolved.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                if remember {
+                    this.remember_recent(
+                        &resolved
+                            .iter()
+                            .map(|(path, _, _)| path.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                let mut folder = None;
+                for (path, is_folder, icon) in resolved {
+                    if let Some(item) = this.recent.iter_mut().find(|(p, _)| *p == path) {
+                        item.1 = icon;
+                    }
+                    if is_folder {
+                        folder.get_or_insert(path);
+                    } else {
+                        cx.open_with_system(&path);
+                    }
+                }
+                if let Some(folder) = folder {
+                    this.navigate(folder, window, cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Turns the path bar into a text field holding the current path, all
@@ -2439,8 +2981,7 @@ impl FileBrowser {
         }
         let suggestions = self.path_suggestions(cx);
         let selected = self.path_edit.as_ref().and_then(|edit| edit.selected);
-        let typed = path_completion::resolve(self.path_input.read(cx).text(), &self.home)
-            .filter(|path| path.exists());
+        let typed = path_completion::resolve(self.path_input.read(cx).text(), &self.home);
         let target = match selected {
             Some(index) => suggestions.get(index).map(|item| item.path.clone()),
             None => typed.or_else(|| suggestions.first().map(|item| item.path.clone())),
@@ -2450,7 +2991,12 @@ impl FileBrowser {
             return;
         };
         self.end_path_edit(window, cx);
-        self.open_paths(&[target], window, cx);
+        let fallback = if selected.is_none() {
+            suggestions.first().map(|item| item.path.clone())
+        } else {
+            None
+        };
+        self.resolve_open(vec![target], true, fallback, window, cx);
     }
 
     fn move_path_selection(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -2995,6 +3541,7 @@ impl FileBrowser {
     }
 
     fn close_search(&mut self, _: &CloseSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs[self.active_tab].remember_position(cx);
         self.tabs[self.active_tab].query.clear();
         self.sync_search(cx);
         self.refresh_tab(self.active_tab, cx);
@@ -3101,13 +3648,15 @@ impl FileBrowser {
         self.tabs[self.active_tab]
             .list
             .update(cx, |list, cx| list.end_drag(cx));
-        let entries = self.folders.get(&location).unwrap_or_else(|| Rc::from([]));
-        let list = file_list_view(entries, self.settings.view, window, cx);
+        if self.ejecting.iter().any(|v| location.starts_with(v)) {
+            return;
+        }
+        let list = file_list_view(Rc::from([]), self.settings.view, window, cx);
         self.tabs.push(BrowserTab {
             id: self.next_tab_id,
             location,
             query: String::new(),
-            request: 0,
+            search_job: None,
             search_revision: 0,
             loading: false,
             list,
@@ -3130,6 +3679,9 @@ impl FileBrowser {
             .list
             .update(cx, |list, cx| list.end_drag(cx));
         if self.tabs.len() == 1 {
+            if !self.can_close(cx) {
+                return;
+            }
             self.save_session();
             window.remove_window();
             return;
@@ -3152,6 +3704,7 @@ impl FileBrowser {
         });
         self.leave_group(closed);
         self.tabs.remove(index);
+        self.release_folder_index();
         self.sync_watched();
         let next = if closed == active {
             sibling
@@ -3492,7 +4045,6 @@ impl FileBrowser {
         }
     }
 
-    /// Lists the folder being typed into off the UI thread, once per folder.
     /// Lists the folder `query` is typing into for completions, off the UI
     /// thread and once per folder; shared by ⌘K and the path bar.
     fn read_children_for(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -3802,8 +4354,8 @@ impl Render for FileBrowser {
                 let paths = this.selection(cx);
                 this.duplicate(paths, cx)
             }))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.revert(true, cx)))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| this.revert(false, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.revert(true, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.revert(false, window, cx)))
             .on_action(cx.listener(|this, _: &CloseContextMenu, window, cx| {
                 if !this.dismiss_context_submenu(cx) {
                     this.close_context_menu(window, cx);
@@ -3919,11 +4471,13 @@ impl Render for FileBrowser {
                 this.index_progress.percent = 0.;
                 this.index_progress.ready = false;
                 for tab in &mut this.tabs {
-                    if !tab.query.is_empty() {
-                        tab.request += 1;
+                    if !tab.query.trim().is_empty()
+                        && (this.settings.search_scope == storage::SearchScope::Indexed
+                            || this.index.covers(&tab.location))
+                    {
+                        tab.search_job = None;
                         tab.loading = false;
                         tab.list.update(cx, |list, cx| {
-                            list.set_entries(Rc::from([]), cx);
                             list.start_loading(cx);
                         });
                     }
@@ -4126,16 +4680,17 @@ impl Render for FileBrowser {
                         let _ = browser.update(cx, |this, cx| this.navigate(path, window, cx));
                     })
                 },
+                ejecting: &self.ejecting,
                 eject: {
                     let browser = cx.entity().downgrade();
-                    Rc::new(move |path, cx: &mut App| {
-                        let _ = browser.update(cx, |this, cx| this.eject(path, cx));
+                    Rc::new(move |path, window: &mut Window, cx: &mut App| {
+                        let _ = browser.update(cx, |this, cx| this.eject(path, window, cx));
                     })
                 },
                 trash_files: {
                     let browser = cx.entity().downgrade();
-                    Rc::new(move |paths, cx: &mut App| {
-                        let _ = browser.update(cx, |this, cx| this.trash(paths, cx));
+                    Rc::new(move |paths, window, cx: &mut App| {
+                        let _ = browser.update(cx, |this, cx| this.trash(paths, window, cx));
                     })
                 },
                 drop_into: {
@@ -4362,6 +4917,7 @@ enum FileAction {
     Rename,
     Duplicate,
     Compress,
+    Convert,
     MakeAlias,
     Copy,
     CopyPath,
@@ -4369,6 +4925,7 @@ enum FileAction {
     ShowInFinder,
     Trash,
     NewFolder,
+    NewFile,
     Eject,
     RemoveFromRecent,
     Share,
@@ -4381,7 +4938,12 @@ impl FileAction {
     fn expands(self) -> bool {
         matches!(
             self,
-            Self::OpenWith | Self::Share | Self::Tags | Self::QuickActions | Self::Services
+            Self::OpenWith
+                | Self::Convert
+                | Self::Share
+                | Self::Tags
+                | Self::QuickActions
+                | Self::Services
         )
     }
 
@@ -4396,6 +4958,7 @@ impl FileAction {
             Self::Rename => "Rename",
             Self::Duplicate => "Duplicate",
             Self::Compress => "Compress",
+            Self::Convert => "Convert",
             Self::MakeAlias => "Make Alias",
             Self::Copy => "Copy",
             Self::CopyPath => "Copy Path",
@@ -4403,6 +4966,7 @@ impl FileAction {
             Self::ShowInFinder => "Show in Finder",
             Self::Trash => "Move to Trash",
             Self::NewFolder => "New Folder",
+            Self::NewFile => "New File",
             Self::Eject => "Eject",
             Self::RemoveFromRecent => "Remove from Recent",
             Self::Share => "Share",
@@ -4452,14 +5016,25 @@ impl FileAction {
     /// The menu for `paths`, `None` marking separators. Blank space (no
     /// paths) offers the current folder's actions. Paste appears only when
     /// the clipboard holds files.
-    fn menu(paths: &[PathBuf], can_paste: bool, package: bool) -> Vec<Option<Self>> {
+    fn menu(
+        paths: &[PathBuf],
+        can_paste: bool,
+        can_create: bool,
+        package: bool,
+    ) -> Vec<Option<Self>> {
+        let mut folder_actions = Vec::new();
+        if can_create {
+            folder_actions.extend([Some(Self::NewFolder), Some(Self::NewFile)]);
+        }
+        if can_paste {
+            folder_actions.push(Some(Self::Paste));
+        }
         if paths.is_empty() {
-            let mut items = vec![Some(Self::NewFolder)];
-            if can_paste {
-                items.push(Some(Self::Paste));
+            if !folder_actions.is_empty() {
+                folder_actions.push(None);
             }
-            items.extend([None, Some(Self::CopyPath), Some(Self::ShowInFinder)]);
-            return items;
+            folder_actions.extend([Some(Self::CopyPath), Some(Self::ShowInFinder)]);
+            return folder_actions;
         }
         let mut items = vec![Some(Self::Open), Some(Self::OpenWith)];
         if package {
@@ -4469,9 +5044,14 @@ impl FileAction {
         if paths.len() == 1 {
             items.push(Some(Self::Rename));
         }
+        items.extend([Some(Self::Duplicate), Some(Self::Compress)]);
+        if paths
+            .iter()
+            .all(|path| file_ops::is_convertible_image(path))
+        {
+            items.push(Some(Self::Convert));
+        }
         items.extend([
-            Some(Self::Duplicate),
-            Some(Self::Compress),
             Some(Self::MakeAlias),
             Some(Self::Copy),
             Some(Self::CopyPath),
@@ -4481,11 +5061,10 @@ impl FileAction {
             Some(Self::Tags),
             None,
             Some(Self::Trash),
-            None,
-            Some(Self::NewFolder),
         ]);
-        if can_paste {
-            items.push(Some(Self::Paste));
+        if !folder_actions.is_empty() {
+            items.push(None);
+            items.extend(folder_actions);
         }
         items.extend([None, Some(Self::QuickActions), Some(Self::Services)]);
         items
@@ -4626,14 +5205,27 @@ enum SearchSource {
     Folder(Arc<search_index::FolderIndex>),
 }
 
-/// An on-the-spot folder index being built; dropping it stops the crawl.
-struct FolderBuild {
-    folder: PathBuf,
+/// One shared directory read for all tabs at this path. A change during
+/// the scan schedules one follow-up instead of superseding every result.
+struct FolderRead {
+    cancelled: Arc<AtomicBool>,
+    refresh_again: bool,
+}
+
+impl Drop for FolderRead {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Dropping a build or query cancels its UI delivery and stops further disk reads.
+struct SearchJob {
     cancelled: Arc<AtomicBool>,
     _task: gpui::Task<()>,
 }
 
-impl Drop for FolderBuild {
+impl Drop for SearchJob {
     fn drop(&mut self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4653,19 +5245,6 @@ fn listed_volumes() -> Vec<(system::Volume, native_icons::FileIcon)> {
 
 fn classify(path: &std::path::Path) -> native_icons::FileIcon {
     native_icons::FileIcon::classify(path, std::fs::symlink_metadata(path).ok().as_ref())
-}
-
-/// Saved recent items that still exist, with their icons.
-fn classify_recent(recent: Vec<PathBuf>) -> Vec<(PathBuf, native_icons::FileIcon)> {
-    recent
-        .into_iter()
-        .filter(|path| path.exists())
-        .take(storage::RECENT_LIMIT)
-        .map(|path| {
-            let icon = classify(&path);
-            (path, icon)
-        })
-        .collect()
 }
 
 /// The window's restorable frame; fullscreen restores to its windowed frame.

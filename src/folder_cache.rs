@@ -32,6 +32,17 @@ impl<T> FolderCache<T> {
         Some(rows)
     }
 
+    pub(super) fn forget_volume(&mut self, volume: &Path) {
+        self.folders.retain(|(path, entries)| {
+            if path.starts_with(volume) {
+                self.rows -= entries.len();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Forgets a folder whose contents just changed.
     pub(super) fn remove(&mut self, folder: &Path) {
         if let Some(position) = self.folders.iter().position(|(path, _)| path == folder) {
@@ -56,5 +67,25 @@ impl<T> FolderCache<T> {
         }
         self.rows += rows.len();
         self.folders.push((folder, rows));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_mount_cannot_inherit_the_last_disks_listing() {
+        let mut cache = FolderCache::new();
+        let root = Path::new("/Volumes/Work");
+        let child = root.join("Docs");
+        let other = Path::new("/Volumes/Work 2");
+        for path in [root, &child, other] {
+            cache.insert(path.to_owned(), Rc::from(["file"]));
+        }
+        cache.forget_volume(root);
+        assert!(cache.get(root).is_none());
+        assert!(cache.get(&child).is_none());
+        assert!(cache.get(other).is_some());
     }
 }

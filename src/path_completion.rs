@@ -184,7 +184,7 @@ pub(super) fn recent(items: &[(PathBuf, FileIcon)], home: &Path) -> Vec<Completi
         .map(|(path, icon)| Completion {
             label: display(path, home),
             path: path.clone(),
-            is_dir: path.is_dir(),
+            is_dir: icon.is_dir,
             icon: icon.clone(),
         })
         .collect()

@@ -177,7 +177,7 @@ unsafe fn file_urls(manager: id, paths: &[PathBuf]) -> id {
     unsafe {
         let urls: id = msg_send![class!(NSMutableArray), array];
         for path in paths {
-            if let Some(url) = file_url(manager, path) {
+            if let Some(url) = crate::file_ops::file_url_with_type(manager, path, Some(false)) {
                 let _: () = msg_send![urls, addObject: url];
             }
         }

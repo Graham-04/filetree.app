@@ -38,6 +38,7 @@ pub(super) struct SidebarView<'a> {
     pub trash: &'a Path,
     pub go_to: GoTo,
     pub eject: Eject,
+    pub ejecting: &'a std::collections::HashSet<PathBuf>,
     pub trash_files: TrashFiles,
     pub context_menu: ContextMenuAt,
 }
@@ -60,9 +61,9 @@ pub(super) type ContextMenuAt = Rc<dyn Fn(Point<Pixels>, PathBuf, Place, &mut Wi
 /// Opens a folder in the active tab.
 pub(super) type GoTo = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// Ejects a volume.
-pub(super) type Eject = Rc<dyn Fn(PathBuf, &mut App)>;
+pub(super) type Eject = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// Moves dropped files to the Trash.
-pub(super) type TrashFiles = Rc<dyn Fn(Vec<PathBuf>, &mut App)>;
+pub(super) type TrashFiles = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
 
 /// Moves or copies dropped files into a sidebar folder.
 pub(super) type DropInto = Rc<dyn Fn(Vec<PathBuf>, PathBuf, &mut App)>;
@@ -129,6 +130,7 @@ impl Sidebar {
             trash,
             go_to,
             eject,
+            ejecting,
             trash_files,
             context_menu,
         } = view;
@@ -264,49 +266,55 @@ impl Sidebar {
                                 || Box::new(crate::ToggleRecent),
                             ))
                             .when(self.recent_open, |list| {
-                                list.children(recent.iter().enumerate().map(
-                                    |(index, (path, icon))| {
-                                        let name = path
-                                            .file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy()
-                                            .into_owned();
-                                        let open = open_recent.clone();
-                                        let target = path.clone();
-                                        div()
-                                            .id(("recent", index))
-                                            .flex()
-                                            .items_center()
-                                            .gap(dp(row::GAP))
-                                            .h(dp(row::HEIGHT))
-                                            .px(dp(10.))
-                                            .rounded(dp(radius::SM))
-                                            .cursor_pointer()
-                                            .when(path == location, |row| row.bg(rgb(0x303030)))
-                                            .when(path != location, |row| {
-                                                row.hover(|row| row.bg(rgb(0x252525)))
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                menu_for(path.clone(), Place::Recent),
-                                            )
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                open(target.clone(), window, cx);
-                                            })
-                                            .child(crate::native_icons::file_icon(
-                                                icon.clone(),
-                                                row::ICON,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(dp(0.))
-                                                    .text_ellipsis()
-                                                    .child(name),
-                                            )
-                                    },
-                                ))
+                                list.children(
+                                    recent
+                                        .iter()
+                                        .filter(|(path, _)| {
+                                            !ejecting.iter().any(|volume| path.starts_with(volume))
+                                        })
+                                        .enumerate()
+                                        .map(|(index, (path, icon))| {
+                                            let name = path
+                                                .file_name()
+                                                .unwrap_or(path.as_os_str())
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            let open = open_recent.clone();
+                                            let target = path.clone();
+                                            div()
+                                                .id(("recent", index))
+                                                .flex()
+                                                .items_center()
+                                                .gap(dp(row::GAP))
+                                                .h(dp(row::HEIGHT))
+                                                .px(dp(10.))
+                                                .rounded(dp(radius::SM))
+                                                .cursor_pointer()
+                                                .when(path == location, |row| row.bg(rgb(0x303030)))
+                                                .when(path != location, |row| {
+                                                    row.hover(|row| row.bg(rgb(0x252525)))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    menu_for(path.clone(), Place::Recent),
+                                                )
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    open(target.clone(), window, cx);
+                                                })
+                                                .child(crate::native_icons::file_icon(
+                                                    icon.clone(),
+                                                    row::ICON,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(dp(0.))
+                                                        .text_ellipsis()
+                                                        .child(name),
+                                                )
+                                        }),
+                                )
                             })
                             .child(section_heading(
                                 "toggle-locations",
@@ -317,6 +325,7 @@ impl Sidebar {
                             .when(self.locations_open, |list| {
                                 list.children(volumes.iter().enumerate().map(
                                     |(index, (volume, icon))| {
+                                        let busy = ejecting.contains(&volume.path);
                                         let target = volume.path.clone();
                                         let go = go_to.clone();
                                         let drop = drop_into.clone();
@@ -364,17 +373,19 @@ impl Sidebar {
                                                 row::ICON,
                                             ))
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(dp(0.))
-                                                    .text_ellipsis()
-                                                    .child(volume.name.clone()),
+                                                div().flex_1().min_w(dp(0.)).text_ellipsis().child(
+                                                    if busy {
+                                                        "Ejecting…".to_owned()
+                                                    } else {
+                                                        volume.name.clone()
+                                                    },
+                                                ),
                                             )
-                                            .when(volume.ejectable, |row| {
+                                            .when(volume.ejectable && !busy, |row| {
                                                 let eject = eject.clone();
                                                 let path = volume.path.clone();
-                                                row.child(eject_button(index, move |cx| {
-                                                    eject(path.clone(), cx)
+                                                row.child(eject_button(index, move |window, cx| {
+                                                    eject(path.clone(), window, cx)
                                                 }))
                                             })
                                     },
@@ -443,8 +454,8 @@ impl Sidebar {
                                     .drag_over::<ExternalPaths>(|row, _, _, _| {
                                         row.bg(rgb(0x1d4f7d))
                                     })
-                                    .on_drop(move |paths: &ExternalPaths, _, cx| {
-                                        trash_files(paths.paths().to_vec(), cx)
+                                    .on_drop(move |paths: &ExternalPaths, window, cx| {
+                                        trash_files(paths.paths().to_vec(), window, cx)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Right,
@@ -570,7 +581,7 @@ fn settings_button() -> impl IntoElement {
         .child(crate::native_icons::symbol("gearshape", row::ICON))
 }
 
-fn eject_button(index: usize, eject: impl Fn(&mut App) + 'static) -> impl IntoElement {
+fn eject_button(index: usize, eject: impl Fn(&mut Window, &mut App) + 'static) -> impl IntoElement {
     div()
         .id(("eject", index))
         .flex_shrink_0()
@@ -584,9 +595,9 @@ fn eject_button(index: usize, eject: impl Fn(&mut App) + 'static) -> impl IntoEl
         .rounded(dp(radius::SM))
         .cursor_pointer()
         .hover(|button| button.bg(rgb(0x2e2e2e)))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            eject(cx);
+            eject(window, cx);
         })
         .child(crate::native_icons::symbol("eject", 12.))
 }

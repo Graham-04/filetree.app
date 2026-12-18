@@ -2,7 +2,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::c_void,
-    future::ready,
     hash::{Hash, Hasher},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
@@ -37,6 +36,7 @@ enum Source {
 #[derive(Clone, Debug)]
 pub(super) struct FileIcon {
     kind: IconKind,
+    pub is_dir: bool,
     /// The file asked of macOS when this kind is first drawn. Shared, so rows
     /// clone it cheaply on every redraw.
     path: Arc<Path>,
@@ -98,9 +98,14 @@ enum IconKind {
 }
 
 impl FileIcon {
-    /// Classifies `path` from its `symlink_metadata`, read by the caller, so
-    /// listing a folder reads each entry once. Call off the UI thread: folders
-    /// check for a custom icon file.
+    /// Only visible folders need this extra filesystem probe.
+    pub(super) fn with_custom_icon(mut self) -> Self {
+        if matches!(self.kind, IconKind::Folder) && self.path.join("Icon\r").exists() {
+            self.kind = IconKind::Own(self.path.clone());
+        }
+        self
+    }
+
     pub(super) fn classify(path: &Path, metadata: Option<&std::fs::Metadata>) -> Self {
         let path: Arc<Path> = path.into();
         let mut preview = None;
@@ -137,6 +142,7 @@ impl FileIcon {
         };
         Self {
             kind,
+            is_dir: metadata.is_some_and(|m| m.is_dir()),
             path,
             preview,
         }
@@ -153,7 +159,6 @@ fn has_own_folder_icon(path: &Path) -> bool {
         || parent == Path::new("/Volumes")
         || home.as_deref() == Some(parent)
         || home.as_deref() == Some(path)
-        || path.join("Icon\r").exists()
 }
 
 impl PartialEq for FileIcon {
@@ -206,7 +211,25 @@ pub(super) fn file_icon(icon: FileIcon, size: f32) -> Img {
                 return Some(Ok(thumbnail));
             }
         }
-        window.use_asset::<IconRaster>(&(source.clone(), pixels, points.to_bits()), cx)
+        window
+            .use_asset::<IconRaster>(&(source.clone(), pixels, points.to_bits()), cx)
+            .or_else(|| {
+                window.use_asset::<IconRaster>(
+                    &(
+                        Source::Symbol {
+                            name: if matches!(&source, Source::File(file) if file.is_dir) {
+                                "folder.fill"
+                            } else {
+                                "doc"
+                            },
+                            on_accent: false,
+                        },
+                        pixels,
+                        points.to_bits(),
+                    ),
+                    cx,
+                )
+            })
     }));
     img(source).size(dp(size)).flex_shrink_0()
 }
@@ -373,6 +396,38 @@ pub(super) fn release_stale_rasters(window: &mut Window, cx: &mut App) {
     }
 }
 
+pub(super) fn forget_volume(volume: &Path, cx: &mut App) {
+    RASTERS.with_borrow_mut(|rasters| {
+        rasters.retain(|(key, image)| {
+            if matches!(&key.0, Source::File(file) if file.path.starts_with(volume)) {
+                cx.remove_asset::<IconRaster>(key);
+                cx.drop_image(image.clone(), None);
+                false
+            } else {
+                true
+            }
+        });
+    });
+    let removed = THUMBNAILS.with_borrow_mut(|slots| {
+        let keys: Vec<_> = slots
+            .keys()
+            .filter(|key| key.0.starts_with(volume))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| slots.remove_entry(&key))
+            .collect::<Vec<_>>()
+    });
+    for (key, slot) in removed {
+        match slot.state {
+            ThumbnailState::Requested(request) => cancel_thumbnail(&request),
+            ThumbnailState::Made(Some(image)) => cx.drop_image(image, None),
+            ThumbnailState::Made(None) => {}
+        }
+        cx.remove_asset::<Thumbnail>(&key);
+    }
+}
+
 /// A file's Quick Look thumbnail at a pixel size, made off the main thread
 /// from macOS's own thumbnail cache where it can.
 struct Thumbnail;
@@ -450,7 +505,7 @@ fn request_thumbnail(
     unsafe {
         let _pool = StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
         let manager: id = msg_send![class!(NSFileManager), defaultManager];
-        let Some(url) = crate::file_ops::file_url(manager, path) else {
+        let Some(url) = crate::file_ops::file_url_with_type(manager, path, Some(false)) else {
             let _ = done.send(Err(anyhow::anyhow!("Could not decode {}", path.display())));
             return None;
         };
@@ -563,22 +618,39 @@ impl Asset for IconRaster {
 
     fn load(
         (source, pixels, points): Self::Source,
-        _: &mut App,
+        cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        // Finish AppKit work on the main thread before returning the future.
-        // Only the owned pixel buffer leaves this call.
-        let raster = rasterize(&source, pixels, f32::from_bits(points));
-        if let Ok(image) = &raster {
-            RASTERS.with_borrow_mut(|rasters| {
-                rasters.push(((source, pixels, points), image.clone()));
-            });
+        // Resolve file icons on a worker. Symbols stay on the main thread.
+        let (send, receive) = futures::channel::oneshot::channel();
+        let key = (source.clone(), pixels, points);
+        let worker = cx.background_executor().clone();
+        cx.spawn(async move |_| {
+            let raster = match source {
+                Source::File(_) => {
+                    worker
+                        .spawn(async move { rasterize(&source, pixels, f32::from_bits(points)) })
+                        .await
+                }
+                Source::Symbol { .. } => rasterize(&source, pixels, f32::from_bits(points)),
+            };
+            if let Ok(image) = &raster {
+                RASTERS.with_borrow_mut(|rasters| rasters.push((key, image.clone())));
+            }
+            let _ = send.send(raster);
+        })
+        .detach();
+        async move {
+            receive
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Icon cancelled")))
+                .map_err(|error| ImageCacheError::Other(Arc::new(error)))
         }
-        ready(raster.map_err(|error| ImageCacheError::Other(Arc::new(error))))
     }
 }
 
 fn rasterize(source: &Source, pixels: u32, points: f32) -> anyhow::Result<Arc<RenderImage>> {
-    // SAFETY: called on the application's main thread. The autorelease pool
+    // SAFETY: symbols run on the main thread. File icons use a private
+    // image copy and offscreen graphics context. The autorelease pool
     // owns temporary AppKit objects, and bitmap bytes are copied before it drains.
     unsafe {
         let _pool = StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
@@ -647,7 +719,8 @@ fn rasterize(source: &Source, pixels: u32, points: f32) -> anyhow::Result<Arc<Re
                 let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
                 let image: id = msg_send![workspace, iconForFile: native_path];
                 anyhow::ensure!(image != nil, "No system icon for {}", path.display());
-                image
+                let private = StrongPtr::new(msg_send![image, copy]);
+                return rasterize_image(*private, pixels);
             }
         };
         rasterize_image(image, pixels)
@@ -656,7 +729,7 @@ fn rasterize(source: &Source, pixels: u32, points: f32) -> anyhow::Result<Arc<Re
 
 /// Draws an NSImage in a square while preserving its aspect ratio.
 ///
-/// SAFETY: Run on the AppKit thread with an autorelease pool. The image must
+/// SAFETY: Run with an autorelease pool and exclusive image access. The image must
 /// remain live for the call, or be nil.
 pub(super) unsafe fn rasterize_image(image: id, pixels: u32) -> anyhow::Result<Arc<RenderImage>> {
     anyhow::ensure!(image != nil, "No native icon");

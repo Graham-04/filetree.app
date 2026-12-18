@@ -307,7 +307,7 @@ impl SearchIndex {
             .filter(|root| root.exists())
             .map(|root| root.as_os_str().as_bytes())
             .collect();
-        let _stream = fsevents::watch_paths(&watched, since, 0.2, tx, generation as u32);
+        let _stream = fsevents::watch_paths(&watched, since, 0.2, tx, generation as u32)?;
         if !cached {
             self.build(generation, since)?;
         }

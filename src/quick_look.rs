@@ -85,6 +85,12 @@ pub(super) fn follow(paths: Vec<PathBuf>, executor: &ForegroundExecutor) {
         .detach();
 }
 
+pub(super) fn close_volume(volume: &std::path::Path, executor: &ForegroundExecutor) {
+    if is_open() && ITEMS.with_borrow(|items| items.iter().any(|path| path.starts_with(volume))) {
+        toggle(Vec::new(), executor);
+    }
+}
+
 pub(super) fn is_open() -> bool {
     // SAFETY: main thread. Checking existence first avoids creating the panel.
     unsafe {
@@ -205,7 +211,7 @@ extern "C" fn item_at(_: &Object, _: Sel, _: id, index: isize) -> id {
             if native_path == nil {
                 return nil;
             }
-            msg_send![class!(NSURL), fileURLWithPath: native_path]
+            msg_send![class!(NSURL), fileURLWithPath: native_path isDirectory: NO]
         }
     })
 }

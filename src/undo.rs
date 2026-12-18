@@ -3,7 +3,11 @@
 //! kept for the session. Reverting never replaces anything: if a file has
 //! since taken a name a step needs, that step fails and the rest still run.
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 use crate::file_ops::{self, Placed, Trashed};
 
@@ -22,11 +26,65 @@ pub(super) enum Step {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Change(Vec<Step>);
+pub(super) struct Change(Vec<(Step, Identity)>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+    destination_device: Option<u64>,
+}
+
+impl Step {
+    fn current_path(&self) -> &Path {
+        match self {
+            Self::Placed(path) => path,
+            Self::Trashed(item) => &item.in_trash,
+            Self::Moved { to, .. } => to,
+        }
+    }
+
+    // Only called on workers. Protect both ends of moves across mounts.
+    fn identity(&self) -> std::io::Result<Identity> {
+        let destination = match self {
+            Self::Placed(_) => None,
+            Self::Trashed(item) => item.original.parent(),
+            Self::Moved { from, .. } => from.parent(),
+        };
+        let meta = std::fs::symlink_metadata(self.current_path())?;
+        Ok(Identity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            created: meta.created().ok(),
+            destination_device: destination
+                .map(std::fs::metadata)
+                .transpose()?
+                .map(|m| m.dev()),
+        })
+    }
+
+    fn touches(&self, volume: &Path) -> bool {
+        match self {
+            Self::Placed(path) => path.starts_with(volume),
+            Self::Trashed(item) => {
+                item.original.starts_with(volume) || item.in_trash.starts_with(volume)
+            }
+            Self::Moved { from, to } => from.starts_with(volume) || to.starts_with(volume),
+        }
+    }
+}
 
 impl Change {
     /// `None` when nothing happened, so empty changes are never recorded.
     pub(super) fn new(steps: Vec<Step>) -> Option<Self> {
+        let steps: Vec<_> = steps
+            .into_iter()
+            .filter_map(|step| {
+                let identity = step.identity().ok()?;
+                Some((step, identity))
+            })
+            .collect();
         (!steps.is_empty()).then_some(Self(steps))
     }
 
@@ -49,8 +107,8 @@ impl Change {
         )
     }
 
-    pub(super) fn steps(&self) -> &[Step] {
-        &self.0
+    pub(super) fn steps(&self) -> impl Iterator<Item = &Step> {
+        self.0.iter().map(|(step, _)| step)
     }
 
     /// The folders whose listings this change affects.
@@ -63,7 +121,7 @@ impl Change {
                 folders.push(parent.to_path_buf());
             }
         };
-        for step in &self.0 {
+        for step in self.steps() {
             match step {
                 Step::Moved { from, to } => {
                     add(from);
@@ -80,12 +138,27 @@ impl Change {
     /// Returns the change that redoes whatever was reverted, and the first
     /// failure, if any.
     pub(super) fn revert(self) -> (Option<Change>, Option<anyhow::Error>) {
+        let total = self.0.len();
         let mut inverse = Vec::new();
         let mut failure = None;
-        for step in self.0.into_iter().rev() {
+        for (step, expected) in self.0.into_iter().rev() {
+            match step.identity() {
+                Ok(identity) if identity == expected => {}
+                result => {
+                    failure.get_or_insert_with(|| {
+                        let path = step.current_path().display();
+                        match result {
+                            Ok(_) => anyhow::anyhow!("The item at {path} or its disk has changed."),
+                            Err(error) => anyhow::Error::new(error)
+                                .context(format!("Could not verify {path} or its destination")),
+                        }
+                    });
+                    continue;
+                }
+            }
             let reverted = match step {
                 Step::Moved { from, to } => {
-                    file_ops::move_item(&to, &from).map(|()| Step::Moved { from: to, to: from })
+                    file_ops::restore_move(&to, &from).map(|()| Step::Moved { from: to, to: from })
                 }
                 Step::Trashed(item) => {
                     file_ops::put_back(&item).map(|()| Step::Placed(item.original))
@@ -104,8 +177,12 @@ impl Change {
                 }
             }
         }
-        // Reverting ran newest first; redoing runs in the original order.
-        inverse.reverse();
+        if total > 1 {
+            failure = failure.map(|error| {
+                error.context(format!("Completed {} of {total} changes", inverse.len()))
+            });
+        }
+        // The inverse runs in reverse, restoring the original order.
         (Change::new(inverse), failure)
     }
 }
@@ -117,6 +194,15 @@ pub(super) struct UndoHistory {
 }
 
 impl UndoHistory {
+    pub(super) fn forget_volume(&mut self, volume: &Path) {
+        let retain = |change: &mut Change| {
+            change.0.retain(|(step, _)| !step.touches(volume));
+            !change.0.is_empty()
+        };
+        self.undo.retain_mut(retain);
+        self.redo.retain_mut(retain);
+    }
+
     /// Records a change the user just made; a new change clears redo.
     pub(super) fn record(&mut self, change: Option<Change>) {
         let Some(change) = change else {

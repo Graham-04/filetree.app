@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::{
-    FileAction, FileBrowser, classify, file_tags, native_file_menu, native_icons,
+    FileAction, FileBrowser, classify, file_ops, file_tags, native_file_menu, native_icons,
     show_file_action_error, sidebar,
     ui::{dp, radius, row, text_size},
 };
@@ -44,6 +44,7 @@ impl Branch {
 #[derive(Clone)]
 enum EntryAction {
     OpenWith(PathBuf),
+    Convert(file_ops::ImageFormat),
     Tag { tag: file_tags::Tag, checked: bool },
     AddTag,
     Workflow(PathBuf),
@@ -109,6 +110,7 @@ pub(super) struct ContextMenu {
     pub package: bool,
     pub sidebar: Option<(sidebar::Place, bool)>,
     can_paste: bool,
+    can_create: bool,
     selected: Option<usize>,
     scroll: ScrollHandle,
     submenu: Option<Submenu>,
@@ -123,6 +125,7 @@ impl ContextMenu {
         paths: Vec<PathBuf>,
         package: bool,
         can_paste: bool,
+        can_create: bool,
         sidebar: Option<(sidebar::Place, bool)>,
     ) -> Self {
         Self {
@@ -131,6 +134,7 @@ impl ContextMenu {
             package,
             sidebar,
             can_paste,
+            can_create,
             selected: None,
             scroll: ScrollHandle::new(),
             submenu: None,
@@ -143,7 +147,7 @@ impl ContextMenu {
     pub fn items(&self) -> Vec<Option<FileAction>> {
         match self.sidebar {
             Some((place, folder)) => FileAction::sidebar_menu(place, folder),
-            None => FileAction::menu(&self.paths, self.can_paste, self.package),
+            None => FileAction::menu(&self.paths, self.can_paste, self.can_create, self.package),
         }
     }
 
@@ -366,28 +370,21 @@ impl FileBrowser {
         if menu.cache.contains_key(&branch) {
             return;
         }
-        if let Branch::Action(FileAction::OpenWith | FileAction::Share) = branch {
-            let entries = if branch.trigger() == FileAction::OpenWith {
-                menu.paths
-                    .first()
-                    .map(|path| system_apps(path))
-                    .unwrap_or_default()
-            } else {
-                native_file_menu::share_choices(&menu.paths)
-                    .into_iter()
-                    .map(|choice| {
-                        let mut entry = Entry::new(
-                            choice.title.clone(),
-                            EntryAction::Share {
-                                index: choice.index,
-                                title: choice.title,
-                            },
-                        );
-                        entry.icon = choice.icon.map(EntryIcon::Share);
-                        entry
-                    })
-                    .collect()
-            };
+        if branch == Branch::Action(FileAction::Share) {
+            let entries = native_file_menu::share_choices(&menu.paths)
+                .into_iter()
+                .map(|choice| {
+                    let mut entry = Entry::new(
+                        choice.title.clone(),
+                        EntryAction::Share {
+                            index: choice.index,
+                            title: choice.title,
+                        },
+                    );
+                    entry.icon = choice.icon.map(EntryIcon::Share);
+                    entry
+                })
+                .collect();
             menu.cache.insert(branch, Some(Ok(entries)));
             return;
         }
@@ -610,6 +607,21 @@ impl FileBrowser {
             EntryAction::BackToQuickActions => {
                 return self.open_context_submenu(FileAction::QuickActions, true, cx);
             }
+            EntryAction::Convert(format) => {
+                let paths = menu.paths.clone();
+                self.close_context_menu(window, cx);
+                return self.create_file_outputs(
+                    FileAction::Convert.label(),
+                    paths,
+                    window,
+                    cx,
+                    move |paths, created| {
+                        paths.iter().try_for_each(|path| {
+                            file_ops::convert_image(path, format).map(|copy| created.push(copy))
+                        })
+                    },
+                );
+            }
             _ => {}
         }
         let title = submenu.branch.trigger().label();
@@ -695,6 +707,10 @@ fn system_apps(path: &std::path::Path) -> Vec<Entry> {
 
 fn load_entries(branch: Branch, home: PathBuf, paths: Vec<PathBuf>) -> anyhow::Result<Vec<Entry>> {
     Ok(match branch {
+        Branch::Action(FileAction::OpenWith) => paths
+            .first()
+            .map(|path| system_apps(path))
+            .unwrap_or_default(),
         Branch::Action(FileAction::Tags) => {
             let mut entries: Vec<_> = file_tags::choices(&paths)?
                 .into_iter()
@@ -717,6 +733,10 @@ fn load_entries(branch: Branch, home: PathBuf, paths: Vec<PathBuf>) -> anyhow::R
             }
             entries
         }
+        Branch::Action(FileAction::Convert) => file_ops::image_conversions(&paths)
+            .into_iter()
+            .map(|format| Entry::new(format.label(), EntryAction::Convert(format)))
+            .collect(),
         Branch::Action(FileAction::Services) => native_file_menu::services(&home, &paths)
             .into_iter()
             .map(|name| Entry::new(name.clone(), EntryAction::Service(name)))

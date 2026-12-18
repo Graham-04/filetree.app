@@ -550,7 +550,14 @@ impl Shared {
         // 10 ms: a change shows in ~12 ms (fseventsd's own delay); at 0.1 s,
         // one made within 0.1 s of another (save then rename) took ~100 ms.
         // `Pace` keeps a busy folder from being listed that often.
-        let new = fsevents::watch(since, 0.01, self.wake.clone(), n);
+        let new = match fsevents::watch(since, 0.01, self.wake.clone(), n) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.replaying.store(false, Ordering::Relaxed);
+                eprintln!("Watching for changes: {error}");
+                return;
+            }
+        };
         *self.stream.lock().unwrap() = Some(new);
     }
 

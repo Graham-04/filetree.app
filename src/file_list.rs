@@ -22,6 +22,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -134,22 +135,22 @@ struct Renaming {
 
 /// Folders browse in place; files and packages such as `.app` bundles open
 /// in their default application.
-pub(super) fn opens_as_folder(path: &std::path::Path) -> bool {
-    path.is_dir() && !is_package(path)
+pub(super) fn opens_as_folder(path: &Path) -> anyhow::Result<bool> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("Could not access {}", path.display()))?;
+    Ok(metadata.is_dir() && !is_package(path))
 }
 
-pub(super) fn is_package(path: &std::path::Path) -> bool {
+fn is_package(path: &std::path::Path) -> bool {
     use cocoa::base::{NO, id, nil};
     use objc::{class, msg_send, sel, sel_impl};
     use std::os::unix::ffi::OsStrExt;
 
-    if !path.is_dir() {
-        return false;
-    }
     let bytes = path.as_os_str().as_bytes();
-    // SAFETY: Foundation and NSWorkspace calls on the main thread; the
-    // returned string is autoreleased and not retained past this call.
+    // SAFETY: NSWorkspace package lookup is thread-safe. Drain temporary
+    // Foundation objects on the worker that performed the lookup.
     unsafe {
+        let _pool = objc::rc::StrongPtr::new(msg_send![class!(NSAutoreleasePool), new]);
         let manager: id = msg_send![class!(NSFileManager), defaultManager];
         let native_path: id = msg_send![manager,
             stringWithFileSystemRepresentation: bytes.as_ptr().cast::<std::ffi::c_char>()
@@ -172,7 +173,7 @@ pub(super) struct FileEntry {
     modified: Option<SystemTime>,
     bytes: Option<u64>,
     icon: native_icons::FileIcon,
-    tags: Vec<Tag>,
+    package: bool,
     /// A folder that accepts drops: not a package such as `.app`.
     drop_target: bool,
 }
@@ -235,7 +236,11 @@ enum Message {
     NoAccess(NoAccess),
 }
 
-pub(super) fn read_directory(directory: &std::path::Path) -> anyhow::Result<Vec<FileEntry>> {
+pub(super) fn read_directory(
+    directory: &Path,
+    cancelled: &AtomicBool,
+    preview: impl FnOnce(Vec<FileEntry>),
+) -> anyhow::Result<Vec<FileEntry>> {
     fsearch::no_materialize();
     let listing = match fs::read_dir(directory) {
         Ok(listing) => listing,
@@ -267,52 +272,86 @@ pub(super) fn read_directory(directory: &std::path::Path) -> anyhow::Result<Vec<
             return Err(error).with_context(|| format!("Could not read {}", directory.display()));
         }
     };
-    let paths = listing
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
+    let mut paths = Vec::new();
+    let mut first = Vec::new();
+    let mut preview = Some(preview);
+    for entry in listing {
+        anyhow::ensure!(!cancelled.load(AtomicOrdering::Relaxed), "Read cancelled");
+        paths.push(
+            entry
+                .with_context(|| format!("Could not finish reading {}", directory.display()))?
+                .path(),
+        );
+        if paths.len() == 128
+            && let Some(send) = preview.take()
+        {
+            first = read_entries(std::mem::take(&mut paths), cancelled)?;
+            send(first.clone());
+        }
+    }
     // Sorted in the default order here, off the UI thread, so the list's own
     // sort finds it already in order.
-    let mut entries = entries_for_paths(paths);
+    let mut entries = if first.is_empty() {
+        read_entries(paths, cancelled)?
+    } else {
+        first.extend(read_entries(paths, cancelled)?);
+        first
+    };
     entries.sort_unstable_by(|a, b| compare_entries(a, b, DEFAULT_SORT, DEFAULT_ASCENDING));
     Ok(entries)
 }
 
-/// Reads metadata and Finder tags across cores. Display labels are formatted
-/// per visible row at render time instead of stored per entry.
-pub(super) fn entries_for_paths(paths: Vec<PathBuf>) -> Vec<FileEntry> {
+// Do not tie up the shared Rayon pool with removable media. A blocked
+// syscall cannot be interrupted, but the next entry can be skipped.
+pub(super) fn read_entries(
+    paths: Vec<PathBuf>,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<Vec<FileEntry>> {
     use rayon::prelude::*;
-    paths
-        .into_par_iter()
-        .with_min_len(256)
-        .map(|path| {
-            let name: SharedString = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-                .into();
-            let link = fs::symlink_metadata(&path).ok();
-            // Only links need a second read, for the size and date of their target.
-            let target = match &link {
-                Some(meta) if meta.file_type().is_symlink() => fs::metadata(&path).ok(),
-                _ => link.clone(),
-            };
-            FileEntry {
-                drop_target: target.as_ref().is_some_and(|meta| meta.is_dir())
-                    && path.extension().is_none(),
-                icon: native_icons::FileIcon::classify(&path, link.as_ref()),
-                tags: file_tags::read(&path).unwrap_or_default(),
-                sort_name: name.to_lowercase(),
-                name,
-                modified: target.as_ref().and_then(|meta| meta.modified().ok()),
-                bytes: target
-                    .as_ref()
-                    .filter(|meta| meta.is_file())
-                    .map(|meta| meta.len()),
-                path,
-            }
-        })
-        .collect()
+    let read = |path| {
+        anyhow::ensure!(!cancelled.load(AtomicOrdering::Relaxed), "Read cancelled");
+        Ok(FileEntry::read(path))
+    };
+    if paths
+        .first()
+        .is_some_and(|path| path.starts_with("/Volumes"))
+    {
+        paths.into_iter().map(read).collect()
+    } else {
+        paths.into_par_iter().with_min_len(256).map(read).collect()
+    }
+}
+
+impl FileEntry {
+    pub(super) fn read(path: PathBuf) -> Self {
+        let name: SharedString = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+            .into();
+        let link = fs::symlink_metadata(&path).ok();
+        // Only links need a second read, for the size and date of their target.
+        let target = match &link {
+            Some(meta) if meta.file_type().is_symlink() => fs::metadata(&path).ok(),
+            _ => link.clone(),
+        };
+        let folder = target.as_ref().is_some_and(|meta| meta.is_dir());
+        let package = folder && path.extension().is_some() && is_package(&path);
+        FileEntry {
+            drop_target: folder && !package,
+            icon: native_icons::FileIcon::classify(&path, link.as_ref()),
+            package,
+            sort_name: name.to_lowercase(),
+            name,
+            modified: target.as_ref().and_then(|meta| meta.modified().ok()),
+            bytes: target
+                .as_ref()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len()),
+            path,
+        }
+    }
 }
 
 /// Drops dotfiles. In a folder only the entry's own name counts, so browsing
@@ -514,12 +553,12 @@ struct Drag {
 pub(super) struct FileList {
     view: View,
     entries: Rc<[FileEntry]>,
+    details: HashMap<PathBuf, (Vec<Tag>, native_icons::FileIcon)>,
+    details_task: Option<Task<()>>,
     order: Vec<usize>,
     sort_column: Column,
     ascending: bool,
     explicit_sort: bool,
-    /// Search results, kept in relevance order until a heading is clicked.
-    ranked: bool,
     modified_width: f32,
     size_width: f32,
     resizing: Option<ColumnResize>,
@@ -574,6 +613,88 @@ impl DisplayedItem {
 }
 
 impl FileList {
+    pub(super) fn position(&self) -> Option<crate::history::Position> {
+        (self.loading.is_none() || !self.entries.is_empty()).then(|| crate::history::Position {
+            offset: Some(self.scroll.offset()),
+            selected: self.selected_paths(usize::MAX),
+            anchor: self
+                .anchor
+                .and_then(|row| self.order.get(row))
+                .map(|index| self.entries[*index].path.clone()),
+        })
+    }
+
+    pub(super) fn restore(&mut self, position: crate::history::Position, cx: &mut Context<Self>) {
+        self.reveal_paths(&position.selected, cx);
+        if let Some(anchor) = position.anchor
+            && let Some(row) = self
+                .order
+                .iter()
+                .position(|&i| self.entries[i].path == anchor)
+        {
+            self.anchor = Some(row);
+        }
+        if let Some(offset) = position.offset {
+            self.reveal_scroll = false;
+            self.scroll.set_offset(offset);
+        }
+    }
+
+    pub(super) fn package(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.path == path && entry.package)
+    }
+
+    // Only request Finder tags and custom icons for rows on screen. Keep
+    // one batch in flight and discard its task when the listing changes.
+    fn load_details(&mut self, rows: Range<usize>, cx: &mut Context<Self>) {
+        if self.details_task.is_some() {
+            return;
+        }
+        let items: Vec<_> = rows
+            .filter_map(|row| {
+                let entry = &self.entries[*self.order.get(row)?];
+                (!self.details.contains_key(&entry.path))
+                    .then(|| (entry.path.clone(), entry.icon.clone()))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let worker = cx.background_executor().clone();
+        if self.details.len() > 2048 {
+            self.details.clear();
+        }
+        self.details_task = Some(cx.spawn(async move |this, cx| {
+            let details = worker
+                .spawn(async move {
+                    fsearch::no_materialize();
+                    items
+                        .into_iter()
+                        .map(|(path, icon)| {
+                            let tags = file_tags::read(&path).unwrap_or_default();
+                            (path, (tags, icon.with_custom_icon()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.details_task = None;
+                this.details.extend(details);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn icon(&self, entry: &FileEntry) -> native_icons::FileIcon {
+        self.details
+            .get(&entry.path)
+            .map(|(_, icon)| icon)
+            .unwrap_or(&entry.icon)
+            .clone()
+    }
+
     pub(super) fn contains_paths(&self, paths: &HashSet<&Path>) -> bool {
         self.entries
             .iter()
@@ -590,11 +711,12 @@ impl FileList {
         Self {
             view,
             entries,
+            details: HashMap::new(),
+            details_task: None,
             order,
             sort_column: DEFAULT_SORT,
             ascending: DEFAULT_ASCENDING,
             explicit_sort: false,
-            ranked: false,
             modified_width: 188.,
             size_width: 92.,
             resizing: None,
@@ -680,6 +802,7 @@ impl FileList {
 
     /// Shows a thin indeterminate bar at the top once a load takes over 150ms.
     pub(super) fn start_loading(&mut self, cx: &mut Context<Self>) {
+        self.set_entries(Rc::from([]), cx);
         self.loading = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
@@ -691,19 +814,18 @@ impl FileList {
         }));
     }
 
+    pub(super) fn preview(&mut self, entries: Rc<[FileEntry]>, cx: &mut Context<Self>) {
+        if self.loading.is_some() && self.entries.is_empty() {
+            self.entries = entries;
+            self.order = (0..self.entries.len()).collect();
+            self.reorder();
+            cx.notify();
+        }
+    }
+
     fn stop_loading(&mut self) {
         self.loading = None;
         self.show_loading = false;
-    }
-
-    pub(super) fn set_search_entries(&mut self, entries: Rc<[FileEntry]>, cx: &mut Context<Self>) {
-        self.ranked = true;
-        self.replace_entries(entries, self.explicit_sort, cx);
-    }
-
-    pub(super) fn set_entries(&mut self, entries: Rc<[FileEntry]>, cx: &mut Context<Self>) {
-        self.ranked = false;
-        self.replace_entries(entries, true, cx);
     }
 
     /// Refreshed rows for the same folder or search retain selection by path,
@@ -715,6 +837,8 @@ impl FileList {
         empty_message: &'static str,
         cx: &mut Context<Self>,
     ) {
+        self.details.clear();
+        self.details_task = None;
         self.stop_loading();
         self.pending_entries = Some((entries, empty_message));
         if self.drag.is_none() && self.resizing.is_none() {
@@ -749,8 +873,11 @@ impl FileList {
         }
         self.entries = entries;
         self.order = (0..self.entries.len()).collect();
-        if self.explicit_sort || !self.ranked {
+        if self.explicit_sort {
             self.reorder();
+        }
+        if selected.is_empty() && anchor.is_none() {
+            return true;
         }
         let selected_entries: Vec<_> = self
             .entries
@@ -766,12 +893,17 @@ impl FileList {
         true
     }
 
-    fn replace_entries(&mut self, entries: Rc<[FileEntry]>, sort: bool, cx: &mut Context<Self>) {
+    /// Folder rows arrive in modified order, searches in relevance order.
+    pub(super) fn set_entries(&mut self, entries: Rc<[FileEntry]>, cx: &mut Context<Self>) {
         if self.view == View::Tiles && !Rc::ptr_eq(&self.entries, &entries) {
             self.remember_tiles();
         }
         self.message = None;
+        self.details.clear();
+        self.details_task = None;
+        self.renaming = None;
         self.stop_loading();
+        self.virtual_scroll.0.borrow_mut().deferred_scroll_to_item = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.entries = entries;
         self.order = (0..self.entries.len()).collect();
@@ -781,7 +913,7 @@ impl FileList {
         self.drag = None;
         self.pending_entries = None;
         self.press = None;
-        if sort {
+        if self.explicit_sort {
             self.reorder();
         }
         cx.notify();
@@ -999,6 +1131,13 @@ impl FileList {
     /// Selects items requested by the system and scrolls to the first one
     /// once the list is laid out.
     pub(super) fn reveal_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            self.selected.0.clear();
+            self.anchor = None;
+            self.reveal_scroll = false;
+            cx.notify();
+            return;
+        }
         let paths: HashSet<_> = paths.iter().collect();
         let selected: Vec<_> = self
             .entries
@@ -1141,7 +1280,7 @@ impl FileList {
             .scroll_to_item(row / self.columns(window), gpui::ScrollStrategy::Top);
         let name = self.entries[self.order[row]].name.to_string();
         let stem = match name.rfind('.') {
-            Some(dot) if dot > 0 && !path.is_dir() => dot,
+            Some(dot) if dot > 0 && !self.entries[self.order[row]].drop_target => dot,
             _ => name.len(),
         };
         let editor = cx.new(|cx| SearchInput::new("", cx));
@@ -1193,26 +1332,30 @@ impl FileList {
 
     /// Shows `from` as `to` at once, keeping it selected; the next listing
     /// confirms it.
-    pub(super) fn apply_rename(&mut self, from: &Path, to: PathBuf, cx: &mut Context<Self>) {
-        let mut entries: Vec<FileEntry> = self.entries.to_vec();
-        let Some(index) = entries.iter().position(|entry| entry.path == from) else {
+    pub(super) fn apply_rename(&mut self, from: &Path, entry: &FileEntry, cx: &mut Context<Self>) {
+        let Some(index) = self.entries.iter().position(|entry| entry.path == from) else {
             return;
         };
-        if let Some(entry) = entries_for_paths(vec![to.clone()]).pop() {
-            entries[index] = entry;
-        }
-        self.replace_keeping_selection(entries, &[to], cx);
+        let mut entries = self.entries.to_vec();
+        entries[index] = entry.clone();
+        self.replace_keeping_selection(entries, std::slice::from_ref(&entry.path), cx);
     }
 
     /// Adds a just-created item and starts renaming it.
     pub(super) fn insert_and_rename(
         &mut self,
-        path: PathBuf,
+        entry: FileEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut entries: Vec<FileEntry> = self.entries.to_vec();
-        entries.extend(entries_for_paths(vec![path.clone()]));
+        let path = entry.path.clone();
+        let mut entries: Vec<FileEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.path != path)
+            .cloned()
+            .collect();
+        entries.push(entry);
         if self.view == View::Tiles {
             self.remember_tiles();
         }
@@ -1220,11 +1363,17 @@ impl FileList {
         self.begin_rename(&path, window, cx);
     }
 
-    /// Hides trashed items at once; the next listing confirms it.
     /// Drops `paths` from the rows, keeping the order and the selection of the
     /// rows that remain. When no selected row remains, the row that took the
     /// place of the last removed one is selected, as in Finder.
-    pub(super) fn remove_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(super) fn remove_paths(&mut self, paths: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+        if self
+            .pending_entries
+            .as_ref()
+            .is_some_and(|(entries, _)| entries.iter().any(|entry| paths.contains(&entry.path)))
+        {
+            self.pending_entries = None;
+        }
         let removed: Vec<bool> = self
             .entries
             .iter()
@@ -1259,7 +1408,7 @@ impl FileList {
             .iter()
             .filter_map(|entry| new_index[*entry])
             .collect();
-        if !selected.contains(&true) && !order.is_empty() {
+        if !self.selected.0.is_empty() && !selected.contains(&true) && !order.is_empty() {
             let removed_rows = self.order[..=last_removed]
                 .iter()
                 .filter(|entry| removed[**entry])
@@ -1381,7 +1530,13 @@ impl FileList {
                 // A drag keeps the selection as it is; nothing collapses.
                 self.press = None;
                 let paths = self.selected_paths(usize::MAX);
-                if crate::drag_out::begin(window, &paths) {
+                let directories = self
+                    .selected
+                    .0
+                    .iter()
+                    .flat_map(|range| range.clone())
+                    .map(|row| self.entries[self.order[row]].icon.is_dir);
+                if crate::drag_out::begin(window, paths.iter().zip(directories)) {
                     self.dragging_out = Some(paths);
                     cx.notify();
                 }
@@ -1745,6 +1900,12 @@ impl Render for FileList {
                             let list = cx.entity();
                             let numerals = ui::tabular_font();
                             move |range, window, cx| {
+                                list.update(cx, |this, cx| {
+                                    this.load_details(
+                                        range.start * columns..range.end * columns,
+                                        cx,
+                                    )
+                                });
                                 let this = list.read(cx);
                                 if this.view == View::Tiles {
                                     let tiles = Tiles {
@@ -1816,7 +1977,7 @@ impl Render for FileList {
                                                     .items_center()
                                                     .gap(dp(row::GAP))
                                                     .child(native_icons::file_icon(
-                                                        entry.icon.clone(),
+                                                        this.icon(entry),
                                                         row::ICON,
                                                     ))
                                                     .child(match &this.renaming {
@@ -1827,7 +1988,14 @@ impl Render for FileList {
                                                                 .flex_1()
                                                                 .min_w(dp(0.))
                                                         }
-                                                        _ => list_name(entry, index),
+                                                        _ => list_name(
+                                                            entry,
+                                                            index,
+                                                            this.details
+                                                                .get(&entry.path)
+                                                                .map(|(tags, _)| tags.as_slice())
+                                                                .unwrap_or_default(),
+                                                        ),
                                                     }),
                                             )
                                             .child(
@@ -1865,7 +2033,8 @@ impl Render for FileList {
                         .min_h(dp(0.))
                         .track_scroll(self.virtual_scroll.clone())
                         .px(dp(14.))
-                        .pb(dp(20.)),
+                        // Leave room for the background menu below the last item.
+                        .pb(dp(40.)),
                     ),
             )
             .when_some(marquee, |view, (origin, end)| {
@@ -1957,7 +2126,7 @@ impl Render for FileList {
     }
 }
 
-fn list_name(entry: &FileEntry, index: usize) -> gpui::Div {
+fn list_name(entry: &FileEntry, index: usize, tags: &[Tag]) -> gpui::Div {
     let label = div().min_w_0().truncate().child(entry.name.clone());
     div()
         .flex_1()
@@ -1966,8 +2135,8 @@ fn list_name(entry: &FileEntry, index: usize) -> gpui::Div {
         .items_center()
         .gap(dp(6.))
         .child(label)
-        .when(!entry.tags.is_empty(), |name| {
-            name.child(tag_indicators(&entry.tags, index))
+        .when(!tags.is_empty(), |name| {
+            name.child(tag_indicators(tags, index))
         })
 }
 
@@ -2430,7 +2599,7 @@ fn tile_line(
                                     list.update(cx, |_, cx| cx.emit(Request::Drop { paths, into }));
                                 })
                         })
-                        .child(native_icons::file_icon(entry.icon.clone(), TILE_ICON)),
+                        .child(native_icons::file_icon(this.icon(entry), TILE_ICON)),
                 )
                 .child(match &this.renaming {
                     Some(renaming) if renaming.path == entry.path => {
@@ -2469,8 +2638,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dotted_folders_accept_drops_and_packages_do_not() {
+        let root = std::env::temp_dir().join(format!("filetree-drop-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let folder = root.join("Project 2.0");
+        let package = root.join("Example.app");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&package).unwrap();
+        let rows = read_directory(&root, &AtomicBool::new(false), |_| {}).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(rows.iter().any(|row| row.path == folder && row.drop_target));
+        assert!(
+            rows.iter()
+                .any(|row| row.path == package && !row.drop_target)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_preview_is_never_a_complete_directory() {
+        let root = std::env::temp_dir().join(format!("filetree-preview-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for i in 0..300 {
+            fs::write(root.join(i.to_string()), []).unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let result = read_directory(&root, &cancelled, |partial| {
+            assert!(!partial.is_empty() && partial.len() < 300);
+            cancelled.store(true, AtomicOrdering::Relaxed);
+        });
+        assert!(result.is_err());
+        let rows = read_directory(&root, &AtomicBool::new(false), |_| {}).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| &row.path)
+                .collect::<HashSet<_>>()
+                .len(),
+            300
+        );
+        assert!(read_directory(&root, &AtomicBool::new(false), |_| {}).is_err());
+    }
+
+    #[test]
     fn a_pressed_item_follows_its_file_through_a_refresh() {
-        let entries = entries_for_paths(vec!["a".into(), "b".into(), "c".into()]);
+        let entries = read_entries(
+            vec!["a".into(), "b".into(), "c".into()],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let pressed = DisplayedItem {
             row: 1,
             path: entries[1].path.clone(),
