@@ -17,6 +17,7 @@ use gpui::{
 mod breadcrumb;
 mod context_menu;
 mod drag_out;
+mod extraction;
 mod file_list;
 mod file_ops;
 mod file_tags;
@@ -1796,6 +1797,7 @@ impl FileBrowser {
         use file_list::Request;
         match request {
             Request::Open(paths) => self.open_paths(paths, window, cx),
+            Request::ExtractionFinished => self.play(ui::Sound::Move),
             Request::QuickLook(paths) => quick_look::toggle(
                 paths.iter().take(quick_look::LIMIT).cloned().collect(),
                 cx.foreground_executor(),
@@ -2787,7 +2789,30 @@ impl FileBrowser {
     ) {
         let (paths, reveal) = match request {
             file_viewer::Request::Open(paths) => (paths, false),
-            file_viewer::Request::Reveal(paths) => (paths, true),
+            file_viewer::Request::Reveal(mut paths) => {
+                // A matching ZIP result is already handled by its originating
+                // list. Do not focus a different tab or queue a second selection.
+                let mut refresh = HashSet::new();
+                paths.retain(|path| {
+                    let matched = self.tabs.iter().any(|tab| {
+                        path.parent() == Some(&tab.location)
+                            && tab
+                                .list
+                                .update(cx, |list, _| list.consume_extraction_reveal(path))
+                    });
+                    if matched && let Some(folder) = path.parent() {
+                        refresh.insert(folder.to_path_buf());
+                    }
+                    !matched
+                });
+                if !refresh.is_empty() {
+                    self.refresh_folders(&refresh.into_iter().collect::<Vec<_>>(), cx);
+                }
+                if paths.is_empty() {
+                    return;
+                }
+                (paths, true)
+            }
         };
         let worker = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -2838,7 +2863,11 @@ impl FileBrowser {
                     if this.ejecting.iter().any(|v| folder.starts_with(v)) {
                         continue;
                     }
-                    if index == 0 {
+                    let active = &this.tabs[this.active_tab];
+                    if index == 0 && active.location == folder && active.query.trim().is_empty() {
+                        this.refresh_folders(&[folder], cx);
+                        this.focus_list(window, cx);
+                    } else if index == 0 {
                         this.navigate(folder, window, cx);
                     } else {
                         this.open_tab(folder, window, cx);
@@ -2853,7 +2882,7 @@ impl FileBrowser {
     }
 
     // A slow package or symlink lookup must not navigate a different tab
-    // after the user moves on. New opens supersede pending lookups.
+    // after the user moves on. ZIP opens in the current list can overlap.
     fn resolve_open(
         &mut self,
         paths: Vec<PathBuf>,
@@ -2865,8 +2894,16 @@ impl FileBrowser {
         let worker = cx.background_executor().clone();
         let active = &self.tabs[self.active_tab];
         let (id, location, query) = (active.id, active.location.clone(), active.query.clone());
-        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
-            let (resolved, missing, failure) = worker
+        let opening_zips = query.trim().is_empty()
+            && fallback.is_none()
+            && paths.iter().all(|path| {
+                path.parent() == Some(&location)
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (resolved, missing, failure, archives) = worker
                 .spawn(async move {
                     let mut missing = Vec::new();
                     let mut resolved = Vec::new();
@@ -2897,12 +2934,24 @@ impl FileBrowser {
                             }
                         }
                     }
-                    (resolved, missing, failure)
+                    let archives = if opening_zips {
+                        resolved
+                            .iter()
+                            .filter_map(|(path, _, _)| extraction::Zip::read(path))
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    (resolved, missing, failure, archives)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let tab = &this.tabs[this.active_tab];
-                if tab.id != id || tab.location != location || tab.query != query {
+                if tab.id != id
+                    || tab.location != location
+                    || tab.query != query
+                    || this.ejecting.iter().any(|v| location.starts_with(v))
+                {
                     return;
                 }
                 if !missing.is_empty() {
@@ -2924,6 +2973,11 @@ impl FileBrowser {
                             .collect::<Vec<_>>(),
                     );
                 }
+                if !archives.is_empty() {
+                    this.tabs[this.active_tab].list.update(cx, |list, _| {
+                        list.expect_extractions(archives);
+                    });
+                }
                 let mut folder = None;
                 for (path, is_folder, icon) in resolved {
                     if let Some(item) = this.recent.iter_mut().find(|(p, _)| *p == path) {
@@ -2940,7 +2994,13 @@ impl FileBrowser {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.opening = if opening_zips {
+            task.detach();
+            None
+        } else {
+            Some(task)
+        };
     }
 
     /// Turns the path bar into a text field holding the current path, all
@@ -3785,7 +3845,7 @@ impl FileBrowser {
         dragging: Option<u64>,
         draggable: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let first = self.tabs[item[0]].id;
         let index = self.item_focus(item);
         let active = item.contains(&self.active_tab);
@@ -3796,7 +3856,7 @@ impl FileBrowser {
             id: first,
             title: title.clone().into(),
         };
-        tab_chip(width, active)
+        tab_chip(width)
             .id(("tab", first))
             .cursor_pointer()
             .drag_over::<ExternalPaths>(|tab, _, _, _| tab.bg(rgb(0x1d4f7d)))
@@ -3867,7 +3927,6 @@ impl FileBrowser {
                         .child(half("drop-after", true))
                 },
             )
-            .into_any_element()
     }
 
     fn tab_row(
@@ -3914,18 +3973,18 @@ impl FileBrowser {
         let slots: Vec<_> = self
             .tab_strip
             .slots()
-            .map(|(live, label, presence)| {
-                let gap = 4. * presence * filled.min(1.);
-                filled += presence;
-                (live, label, presence, gap)
+            .map(|tab| {
+                let gap = 4. * tab.presence * filled.min(1.);
+                filled += tab.presence;
+                (tab, gap)
             })
             .collect();
-        let gaps = slots.iter().map(|slot| slot.3).sum::<f32>();
+        let gaps = slots.iter().map(|slot| slot.1).sum::<f32>();
         let width = ((available / scale - gaps) / filled.max(1.)).max(36.);
-        if let Some(position) = slots
-            .iter()
-            .find_map(|&(live, label, presence, _)| live.filter(|_| label.active && presence < 1.))
-        {
+        if let Some(position) = slots.iter().find_map(|(tab, _)| {
+            tab.position
+                .filter(|_| tab.label.active && tab.presence < 1.)
+        }) {
             // A tab entering at the far end of an overflowing strip keeps
             // itself in view as its slot opens.
             self.tab_scroll.scroll_to_item(position);
@@ -3939,47 +3998,45 @@ impl FileBrowser {
         let mut children = Vec::with_capacity(items.len() + 1);
         let mut leading = div().flex().flex_shrink_0().h_full();
         let mut has_departing = false;
-        for (live, label, presence, gap) in slots {
+        for (tab, gap) in slots {
+            let (label, presence) = (tab.label, tab.presence);
+            // The slot is the tab's face: a solid pill that opens and closes
+            // around contents which stay full size and centered. Nothing
+            // fades, so the strip never dims or blinks as a tab arrives.
             let slot = div()
+                .relative()
                 .flex_shrink_0()
                 .h_full()
                 .w(dp(width * presence))
                 .ml(dp(gap))
                 .overflow_hidden()
-                .opacity(presence);
-            if let Some(position) = live {
+                .rounded(dp(radius::MD))
+                .bg(mix(0x222222, 0x353535, tab.highlight));
+            if let Some(position) = tab.position {
                 let next = firsts.get(position + 1).copied();
-                children.push(leading.child(slot.child(self.tab_item(
-                    &items[position],
-                    next,
-                    width,
-                    dragging,
-                    items.len() > 1,
-                    cx,
-                ))));
+                let item =
+                    self.tab_item(&items[position], next, width, dragging, items.len() > 1, cx);
+                children.push(leading.child(slot.child(tab_contents(item, width, &tab))));
                 leading = div().flex().flex_shrink_0().h_full();
                 has_departing = false;
             } else {
                 has_departing = true;
                 let show_close = width >= 100. || label.active;
-                leading = leading.child(
-                    slot.child(
-                        tab_chip(width, label.active)
-                            .when(width >= 70., |tab| tab.child(tab_text(label.title.clone())))
-                            .when(width < 70. && !show_close, |tab| tab.child(tab_dot()))
-                            .when(show_close, |tab| {
-                                tab.child(
-                                    div()
-                                        .size(dp(ui::CLOSE_BUTTON_SIZE))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(ui::close_icon(10.)),
-                                )
-                            }),
-                    ),
-                );
+                let snapshot = tab_chip(width)
+                    .when(width >= 70., |tab| tab.child(tab_text(label.title.clone())))
+                    .when(width < 70. && !show_close, |tab| tab.child(tab_dot()))
+                    .when(show_close, |tab| {
+                        tab.child(
+                            div()
+                                .size(dp(ui::CLOSE_BUTTON_SIZE))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ui::close_icon(10.)),
+                        )
+                    });
+                leading = leading.child(slot.child(tab_contents(snapshot, width, &tab)));
             }
         }
         if has_departing {
@@ -4901,9 +4958,8 @@ impl Render for FileBrowser {
     }
 }
 
-/// A small icon button at a path bar's right end: shaded while `chosen`,
-/// dimmed and inert unless `enabled`.
-fn tab_chip(width: f32, active: bool) -> gpui::Div {
+/// A tab's contents at its full `width`; the slot around it paints the face.
+fn tab_chip(width: f32) -> gpui::Div {
     div()
         .relative()
         .flex()
@@ -4914,8 +4970,31 @@ fn tab_chip(width: f32, active: bool) -> gpui::Div {
         .items_center()
         .justify_center()
         .rounded(dp(radius::MD))
-        .bg(rgb(if active { 0x353535 } else { 0x222222 }))
-        .text_color(rgb(if active { 0xeeeeee } else { 0xaaaaaa }))
+}
+
+/// Colors a tab's contents for its slot and, while the slot opens or closes,
+/// keeps them centered in it, so the slot's edges uncover the label from its
+/// middle outward.
+fn tab_contents<T: Styled>(chip: T, width: f32, tab: &motion::ShownTab) -> T {
+    let chip = chip.text_color(mix(0xaaaaaa, 0xeeeeee, tab.highlight));
+    if tab.presence >= 1. {
+        return chip;
+    }
+    chip.absolute()
+        .top_0()
+        .left(dp(width * (tab.presence - 1.) / 2.))
+}
+
+/// The opaque color `amount` of the way from one to another.
+fn mix(from: u32, to: u32, amount: f32) -> gpui::Rgba {
+    let (from, to) = (rgb(from), rgb(to));
+    let channel = |from: f32, to: f32| from + (to - from) * amount;
+    gpui::Rgba {
+        r: channel(from.r, to.r),
+        g: channel(from.g, to.g),
+        b: channel(from.b, to.b),
+        a: 1.,
+    }
 }
 
 fn tab_text(title: String) -> gpui::Div {
@@ -4931,6 +5010,8 @@ fn tab_dot() -> gpui::Div {
     div().size(dp(8.)).rounded_full().bg(rgb(0x0a84ff))
 }
 
+/// A small icon button at a path bar's right end: shaded while `chosen`,
+/// dimmed and inert unless `enabled`.
 fn path_bar_button(
     id: &'static str,
     icon: impl IntoElement,

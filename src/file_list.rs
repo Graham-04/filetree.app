@@ -1,4 +1,5 @@
 use crate::{
+    extraction::{Extractions, Zip},
     file_tags::{self, Tag},
     motion::{self, Presence},
     native_icons,
@@ -99,6 +100,7 @@ const TILE_NAME_MARGIN: f32 = 18.;
 pub(super) enum Request {
     /// Double-click, Enter, or ⌘↓.
     Open(Vec<PathBuf>),
+    ExtractionFinished,
     QuickLook(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
     CopyPath(Vec<PathBuf>),
@@ -574,6 +576,7 @@ pub(super) struct FileList {
     sort_column: Column,
     ascending: bool,
     explicit_sort: bool,
+    extractions: Extractions,
     modified_width: f32,
     size_width: f32,
     resizing: Option<ColumnResize>,
@@ -738,6 +741,7 @@ impl FileList {
             sort_column: DEFAULT_SORT,
             ascending: DEFAULT_ASCENDING,
             explicit_sort: false,
+            extractions: Extractions::default(),
             modified_width: 188.,
             size_width: 92.,
             resizing: None,
@@ -768,29 +772,24 @@ impl FileList {
         if self.view == view {
             return;
         }
-        // Fade the two layouts as units. Keep the outgoing scroll position
-        // until the fade finishes, including when the user reverses it.
-        let now = Instant::now();
-        let reversing = self
-            .view_fade
-            .take()
-            .filter(|fade| now - fade.start < VIEW_FADE);
-        let (incoming, start) = match reversing {
-            // The easing curve is symmetric, so mirroring the elapsed time
-            // preserves both opacities and only travels the remaining distance.
-            Some(fade) => (
-                fade.scroll,
-                now - VIEW_FADE.saturating_sub(now - fade.start),
+        // Fade the two layouts as units. An unfinished fade turns back from
+        // where it is: the layout it was leaving returns with the scroll
+        // position it kept.
+        let (incoming, mut tiles) = match self.view_fade.take() {
+            Some(fade) => (fade.scroll, fade.tiles),
+            None => (
+                UniformListScrollHandle::new(),
+                Presence::lasting(self.view == View::Tiles, VIEW_FADE),
             ),
-            None => (UniformListScrollHandle::new(), now),
         };
         let previous = std::mem::replace(&mut self.virtual_scroll, incoming);
         self.scroll = self.virtual_scroll.0.borrow().base_handle.clone();
         if self.presented && !self.entries.is_empty() && !motion::reduced() {
+            tiles.set(view == View::Tiles);
             self.view_fade = Some(ViewFade {
                 view: self.view,
                 scroll: previous,
-                start,
+                tiles,
             });
         }
         self.tile_motion = TileMotion::default();
@@ -857,6 +856,30 @@ impl FileList {
         self.show_loading = false;
     }
 
+    pub(super) fn expect_extractions(&mut self, archives: Vec<Zip>) {
+        for zip in archives {
+            self.extractions.expect(zip, &self.entries);
+        }
+    }
+
+    pub(super) fn consume_extraction_reveal(&mut self, path: &Path) -> bool {
+        self.extractions.consume_reveal(path)
+    }
+
+    fn arrange_extractions(
+        &mut self,
+        selected: &HashSet<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let arrivals = self
+            .extractions
+            .arrange(&self.entries, &mut self.order, selected);
+        for _ in 0..arrivals.count {
+            cx.emit(Request::ExtractionFinished);
+        }
+        arrivals.select
+    }
+
     /// Refreshed rows for the same folder or search retain selection by path,
     /// sorting, and scroll offset. Let an in-progress gesture finish against
     /// the rows it started with.
@@ -871,12 +894,12 @@ impl FileList {
         self.stop_loading();
         self.pending_entries = Some((entries, empty_message));
         if self.drag.is_none() && self.resizing.is_none() {
-            self.apply_pending_entries();
+            self.apply_pending_entries(cx);
         }
         cx.notify();
     }
 
-    fn apply_pending_entries(&mut self) -> bool {
+    fn apply_pending_entries(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((entries, empty_message)) = self.pending_entries.take() else {
             return false;
         };
@@ -904,6 +927,12 @@ impl FileList {
         self.order = (0..self.entries.len()).collect();
         if self.explicit_sort {
             self.reorder();
+        }
+        if let Some(row) = self.arrange_extractions(&selected, cx) {
+            self.selected.replace(row..row + 1);
+            self.anchor = Some(row);
+            self.reveal_scroll = true;
+            return true;
         }
         if selected.is_empty() && anchor.is_none() {
             return true;
@@ -949,6 +978,7 @@ impl FileList {
         }
         self.message = None;
         self.searching = false;
+        self.extractions = Extractions::default();
         self.search_limit = None;
         self.details.clear();
         self.details_task = None;
@@ -982,7 +1012,8 @@ impl FileList {
     }
 
     fn sort(&mut self, column: Column, cx: &mut Context<Self>) {
-        self.finish_drag();
+        self.finish_drag(cx);
+        self.extractions = Extractions::default();
         self.explicit_sort = true;
         let mut selected = vec![false; self.entries.len()];
         for (row, entry) in self.order.iter().enumerate() {
@@ -1079,7 +1110,7 @@ impl FileList {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.finish_drag();
+                                this.finish_drag(cx);
                                 let width = if column == Column::Modified {
                                     this.modified_width
                                 } else {
@@ -1135,12 +1166,12 @@ impl FileList {
             cx.emit(Request::DragEnded(paths));
         }
         let resizing = self.resizing.take().is_some();
-        if self.finish_drag() || resizing {
+        if self.finish_drag(cx) || resizing {
             cx.notify();
         }
     }
 
-    fn finish_drag(&mut self) -> bool {
+    fn finish_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let drag = self.drag.take();
         let finished = drag.is_some();
         if let Some(drag) = drag.filter(|drag| drag.active) {
@@ -1158,7 +1189,7 @@ impl FileList {
                 self.selected = drag.hits;
             }
         }
-        let updated = self.resizing.is_none() && self.apply_pending_entries();
+        let updated = self.resizing.is_none() && self.apply_pending_entries(cx);
         finished || updated
     }
 
@@ -1419,6 +1450,7 @@ impl FileList {
     /// rows that remain. When no selected row remains, the row that took the
     /// place of the last removed one is selected, as in Finder.
     pub(super) fn remove_paths(&mut self, paths: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+        self.extractions.remove(paths);
         if self
             .pending_entries
             .as_ref()
@@ -1489,6 +1521,7 @@ impl FileList {
         self.entries = entries.into();
         self.order = (0..self.entries.len()).collect();
         self.reorder();
+        self.arrange_extractions(&HashSet::new(), cx);
         let rows: Vec<bool> = self
             .entries
             .iter()
@@ -1645,9 +1678,9 @@ impl FileList {
         };
     }
 
-    fn auto_scroll(&mut self, window: &Window) {
+    fn auto_scroll(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
-            self.finish_drag();
+            self.finish_drag(cx);
             return;
         }
         let line_height = self.line_height(window);
@@ -1655,7 +1688,7 @@ impl FileList {
             return;
         };
         if drag.row_height != line_height {
-            self.finish_drag();
+            self.finish_drag(cx);
             return;
         }
         if !drag.active {
@@ -1771,7 +1804,7 @@ fn edge_scroll_speed(y: f32, height: f32) -> f32 {
 
 impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.auto_scroll(window);
+        self.auto_scroll(window, cx);
         if self.resizing.is_some() {
             let list = cx.entity();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -1809,7 +1842,14 @@ impl Render for FileList {
         } else {
             self.animate_tiles(window);
         }
-        let amount = self.view_opacity(window);
+        let tiles_amount = self.advance_view_fade(window);
+        // The layout being left clears before the other appears, so the two
+        // never show through each other.
+        let opacity = |view| match (tiles_amount, view) {
+            (Some(amount), View::List) => (1. - amount * 2.).max(0.),
+            (Some(amount), View::Tiles) => (amount * 2. - 1.).max(0.),
+            (None, _) => 1.,
+        };
         div()
             .id("file-list")
             .relative()
@@ -1924,13 +1964,13 @@ impl Render for FileList {
                     self.content(fade.view, fade.scroll.clone(), cx)
                         .absolute()
                         .inset_0()
-                        .opacity(1. - amount),
+                        .opacity(opacity(fade.view)),
                 )
             })
             .child(
                 self.content(self.view, self.virtual_scroll.clone(), cx)
                     .when(self.view_fade.is_some(), |layer| {
-                        layer.occlude().opacity(amount)
+                        layer.occlude().opacity(opacity(self.view))
                     }),
             )
             .when_some(self.search_limit, |view, limit| {
@@ -2179,12 +2219,15 @@ fn rename_field(renaming: &Renaming) -> gpui::Div {
         .child(renaming.editor.clone())
 }
 
-const VIEW_FADE: Duration = Duration::from_millis(150);
+const VIEW_FADE: Duration = Duration::from_millis(240);
 
+/// A switch between rows and tiles that is still under way.
 struct ViewFade {
+    /// The layout being left, and its scroll position.
     view: View,
     scroll: UniformListScrollHandle,
-    start: Instant,
+    /// How far the folder is into tiles: 0 as rows, 1 as tiles.
+    tiles: Presence,
 }
 
 /// The grid's measurements for one frame.
@@ -2312,17 +2355,16 @@ impl FileList {
         }
     }
 
-    fn view_opacity(&mut self, window: &Window) -> f32 {
-        let Some(fade) = &self.view_fade else {
-            return 1.;
-        };
-        let elapsed = fade.start.elapsed();
-        if elapsed >= VIEW_FADE || motion::reduced() {
+    /// How far a switch of view is into tiles, or `None` once it has settled.
+    fn advance_view_fade(&mut self, window: &Window) -> Option<f32> {
+        let fade = self.view_fade.as_mut()?;
+        if fade.tiles.advance(Instant::now(), motion::reduced()) {
+            window.request_animation_frame();
+            Some(fade.tiles.value())
+        } else {
             self.view_fade = None;
-            return 1.;
+            None
         }
-        window.request_animation_frame();
-        ease_in_out(elapsed.as_secs_f32() / VIEW_FADE.as_secs_f32())
     }
 
     fn content(

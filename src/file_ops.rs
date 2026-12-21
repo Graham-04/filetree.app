@@ -642,12 +642,15 @@ pub(super) fn compress(paths: &[PathBuf]) -> Result<PathBuf> {
     let stage = StagingDir::new(folder)?;
     let staged = stage.path.join("archive.zip");
     let mut command;
-    if sources.len() == 1 && !fs::symlink_metadata(first)?.is_symlink() {
+    let first_type = fs::symlink_metadata(first)?.file_type();
+    if sources.len() == 1 && !first_type.is_symlink() {
         command = Command::new("/usr/bin/ditto");
-        command
-            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
-            .arg(first)
-            .arg(&staged);
+        command.args(["-c", "-k", "--sequesterRsrc"]);
+        // For a single file --keepParent would also archive its parent name.
+        if first_type.is_dir() {
+            command.arg("--keepParent");
+        }
+        command.arg(first).arg(&staged);
     } else {
         command = Command::new("/usr/bin/tar");
         command
@@ -1093,6 +1096,10 @@ pub(super) fn path_text(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        extraction::{Arrivals, Extractions, Zip},
+        file_list::FileEntry,
+    };
 
     #[test]
     fn simultaneous_renames_preserve_both_files() {
@@ -1575,6 +1582,248 @@ mod tests {
         let entries = String::from_utf8(listing.stdout).unwrap();
         assert!(entries.lines().any(|name| name.ends_with("first.txt")));
         assert!(entries.lines().any(|name| name.ends_with("second.txt")));
+    }
+
+    #[test]
+    fn single_file_zip_extracts_without_its_parent_folder() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let source = scratch.path.join("notes.txt");
+        fs::write(&source, "original").unwrap();
+        let archive = compress(&[source]).unwrap();
+        let destination = scratch.path.join("expanded");
+        assert!(
+            Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(archive)
+                .arg(&destination)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("notes.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn expanded_folder_follows_its_zip_even_with_an_older_date_and_a_different_name() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let folder = scratch.path.join("typeface-v1.000");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("font.otf"), "font").unwrap();
+        let archive = scratch.path.join("typeface-v1.0.zip");
+        fs::rename(compress(std::slice::from_ref(&folder)).unwrap(), &archive).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        let mut extractions = Extractions::default();
+        let other = scratch.path.join("unrelated");
+        fs::write(&other, "other").unwrap();
+        let selected = HashSet::from([archive.as_path()]);
+        let mut entries = vec![
+            FileEntry::read(archive.clone()),
+            FileEntry::read(other.clone()),
+        ];
+        extractions.expect(Zip::read(&archive).unwrap(), &entries);
+        let mut order = vec![0, 1];
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &selected),
+            Arrivals::default()
+        );
+        assert_eq!(order, [0, 1]);
+
+        assert!(
+            Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(&archive)
+                .arg(&scratch.path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(folder.join("font.otf").is_file());
+        entries.push(FileEntry::read(folder.clone()));
+        order.push(2);
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &selected),
+            Arrivals {
+                count: 1,
+                select: Some(1)
+            }
+        );
+        assert_eq!(order, [0, 2, 1]);
+
+        // Re-reading after another change must not reselect the result.
+        let mut refreshed = [2, 1, 0];
+        assert_eq!(
+            extractions.arrange(&entries, &mut refreshed, &selected),
+            Arrivals::default()
+        );
+        assert_eq!(refreshed, [1, 0, 2]);
+
+        extractions.expect(Zip::read(&archive).unwrap(), &entries);
+        let copy = scratch.path.join("typeface-v1.000 2");
+        fs::create_dir(&copy).unwrap();
+        entries.push(FileEntry::read(copy));
+        let mut order = [0, 1, 2, 3];
+        let changed_selection = HashSet::from([other.as_path()]);
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &changed_selection),
+            Arrivals {
+                count: 1,
+                select: None
+            }
+        );
+        assert_eq!(order, [0, 3, 2, 1]);
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &changed_selection),
+            Arrivals::default()
+        );
+    }
+
+    #[test]
+    fn multi_item_zip_expands_into_a_folder_named_after_the_archive() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let a = scratch.path.join("one");
+        let b = scratch.path.join("two");
+        fs::write(&a, []).unwrap();
+        fs::write(&b, []).unwrap();
+        let archive = compress(&[a, b]).unwrap();
+        let mut extractions = Extractions::default();
+        extractions.expect(
+            Zip::read(&archive).unwrap(),
+            &[FileEntry::read(archive.clone())],
+        );
+        let folder = scratch.path.join("Archive");
+        fs::create_dir(&folder).unwrap();
+        let entries = [FileEntry::read(folder), FileEntry::read(archive.clone())];
+        let mut order = [0, 1];
+        let selected = HashSet::from([archive.as_path()]);
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &selected),
+            Arrivals {
+                count: 1,
+                select: Some(1)
+            }
+        );
+        assert_eq!(order, [1, 0]);
+    }
+
+    #[test]
+    fn automatic_reveal_preserves_a_new_selection_in_either_event_order() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let output = scratch.path.join("notes.txt");
+        let other = scratch.path.join("other.txt");
+        fs::write(&output, "notes").unwrap();
+        fs::write(&other, "other").unwrap();
+        let archive = compress(std::slice::from_ref(&output)).unwrap();
+        fs::remove_file(&output).unwrap();
+        for reveal_first in [true, false] {
+            let mut extractions = Extractions::default();
+            let mut entries = vec![
+                FileEntry::read(archive.clone()),
+                FileEntry::read(other.clone()),
+            ];
+            extractions.expect(Zip::read(&archive).unwrap(), &entries);
+            assert!(!extractions.consume_reveal(&other));
+            fs::write(&output, "notes").unwrap();
+            entries.push(FileEntry::read(output.clone()));
+            if reveal_first {
+                assert!(extractions.consume_reveal(&output));
+            }
+            let mut order = [0, 1, 2];
+            let selected = HashSet::from([other.as_path()]);
+            assert_eq!(
+                extractions.arrange(&entries, &mut order, &selected),
+                Arrivals {
+                    count: 1,
+                    select: None
+                }
+            );
+            assert_eq!(order, [0, 2, 1]);
+            if !reveal_first {
+                assert!(extractions.consume_reveal(&output));
+            }
+            // A subsequent explicit Show in Finder must still work.
+            assert!(!extractions.consume_reveal(&output));
+            fs::remove_file(&output).unwrap();
+        }
+    }
+
+    #[test]
+    fn overlapping_zips_keep_both_results_and_select_the_final_row() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let mut entries = Vec::new();
+        let mut outputs = Vec::new();
+        for name in ["first", "second"] {
+            let path = scratch.path.join(name);
+            fs::write(&path, name).unwrap();
+            entries.push(FileEntry::read(
+                compress(std::slice::from_ref(&path)).unwrap(),
+            ));
+            fs::remove_file(&path).unwrap();
+            outputs.push(path);
+        }
+        let mut extractions = Extractions::default();
+        for entry in &entries {
+            extractions.expect(Zip::read(&entry.path).unwrap(), &entries);
+        }
+        let archive = entries[0].path.clone();
+        let selected = HashSet::from([archive.as_path()]);
+        for path in outputs {
+            fs::write(&path, "expanded").unwrap();
+            entries.push(FileEntry::read(path));
+        }
+        // The second output moves from above the first ZIP to below it.
+        let mut order = [3, 0, 1, 2];
+        assert_eq!(
+            extractions.arrange(&entries, &mut order, &selected),
+            Arrivals {
+                count: 2,
+                select: Some(1)
+            }
+        );
+        assert_eq!(order, [0, 2, 1, 3]);
+        let mut refreshed = [1, 0, 3, 2];
+        assert_eq!(
+            extractions.arrange(&entries, &mut refreshed, &selected),
+            Arrivals::default()
+        );
+        assert_eq!(refreshed, [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn overlapping_opens_of_one_zip_reserve_numbered_results() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let file = scratch.path.join("notes.txt");
+        fs::write(&file, "original").unwrap();
+        let archive = compress(std::slice::from_ref(&file)).unwrap();
+        let existing = scratch.path.join("notes 3.txt");
+        fs::write(&existing, "existing").unwrap();
+        let mut entries = vec![
+            FileEntry::read(archive.clone()),
+            FileEntry::read(file),
+            FileEntry::read(existing),
+        ];
+        let mut extractions = Extractions::default();
+        for _ in 0..2 {
+            extractions.expect(Zip::read(&archive).unwrap(), &entries);
+        }
+        let mut order = vec![0, 1, 2];
+        for number in [4, 2] {
+            let copy = scratch.path.join(format!("notes {number}.txt"));
+            fs::write(&copy, "copy").unwrap();
+            assert!(extractions.consume_reveal(&copy));
+            order.push(entries.len());
+            entries.push(FileEntry::read(copy));
+            assert_eq!(
+                extractions.arrange(&entries, &mut order, &HashSet::new()),
+                Arrivals {
+                    count: 1,
+                    select: None
+                }
+            );
+        }
+        assert_eq!(order, [0, 3, 4, 1, 2]);
     }
 
     #[test]

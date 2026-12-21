@@ -92,7 +92,7 @@ pub(super) fn beep() {
 pub(super) enum Sound {
     /// The Dock's drag-to-Trash sound, for Move to Trash.
     Trash,
-    /// The Dock's “poof”, for files moved or copied by a drop.
+    /// The Dock's “poof”, for moves, copies and ZIP extractions.
     Move,
 }
 
