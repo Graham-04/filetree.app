@@ -2176,6 +2176,75 @@ impl FileBrowser {
         .detach();
     }
 
+    /// The Trash the sidebar opens.
+    fn trash_folder(&self) -> PathBuf {
+        self.home.join(".Trash")
+    }
+
+    /// Asks first, then permanently deletes everything in the Trash.
+    fn empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Permanently delete all items in the Trash?",
+            Some("You can’t undo this action."),
+            &["Empty Trash", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.delete_trash_contents(window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn delete_trash_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let trash = self.trash_folder();
+        // An undo or a move may be taking items back out of the Trash.
+        if self.reverting || !self.writes.is_empty() || self.transfers.uses_volume(&trash) {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                "Couldn’t Empty Trash",
+                Some("Wait for the current file operation to finish, then try again."),
+                &["OK"],
+                cx,
+            ));
+            return;
+        }
+        let Some(writes) = self.begin_write([trash.clone()], window, cx) else {
+            return;
+        };
+        cx.notify();
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = trash.clone();
+            let (deleted, error) = worker
+                .spawn(async move { file_ops::empty_trash(&folder) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_write(writes);
+                if !deleted.is_empty() {
+                    for tab in &this.tabs {
+                        tab.list
+                            .update(cx, |list, cx| list.remove_paths(&deleted, cx));
+                    }
+                    this.play(ui::Sound::EmptyTrash);
+                    this.undo.forget_deleted(&deleted);
+                }
+                // A folder that failed may still have lost some contents.
+                this.refresh_folders(&[trash], cx);
+                if let Some(error) = error {
+                    show_file_action_error("Couldn’t Empty Trash", &error, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rename(&mut self, from: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (from, name) = (from.to_owned(), name.to_owned());
         let Some(writes) = self.begin_write([from.clone()], window, cx) else {
@@ -3530,8 +3599,45 @@ impl FileBrowser {
                     cx.weak_entity(),
                 ))
             })
+            .when(tab.location == self.trash_folder(), |bar| {
+                bar.child(self.empty_trash_button(tab_index, cx))
+            })
             .when(controls, |bar| bar.child(self.view_toggle(cx)))
             .child(self.pane_controls(tab_index, cx))
+    }
+
+    /// In the path bar of a pane showing the Trash.
+    fn empty_trash_button(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[tab_index];
+        let enabled = !tab.list.read(cx).is_empty() && !self.writes.contains_key(&tab.location);
+        div()
+            .id("empty-trash")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(dp(24.))
+            .px(dp(8.))
+            .ml(dp(8.))
+            .rounded(dp(radius::SM))
+            .bg(rgb(0x303030))
+            .text_size(dp(text_size::DETAIL))
+            .child("Empty Trash")
+            // Even dimmed, a click here is not one on the path bar.
+            .cursor_default()
+            .when(!enabled, |button| {
+                button
+                    .opacity(0.35)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(0x424242)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.empty_trash(window, cx);
+                    }))
+            })
     }
 
     /// Rows or tiles, at the right end of the top right pane's path bar.
@@ -4784,7 +4890,7 @@ impl Render for FileBrowser {
                 },
                 sounds_muted: self.settings.mute_sounds,
                 volumes: &self.volumes,
-                trash: &self.home.join(".Trash"),
+                trash: &self.trash_folder(),
                 context_menu: {
                     let browser = cx.entity().downgrade();
                     Rc::new(

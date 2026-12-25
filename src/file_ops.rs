@@ -80,6 +80,48 @@ fn trash_one(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Permanently deletes everything in `trash`, hidden items included. An item
+/// that can't be deleted, such as a locked file, doesn't stop the rest.
+/// Returns the items deleted and the first failure, if any.
+pub(super) fn empty_trash(trash: &Path) -> (HashSet<PathBuf>, Option<anyhow::Error>) {
+    let items = fs::read_dir(trash).and_then(|items| items.collect::<io::Result<Vec<_>>>());
+    let items = match items {
+        Ok(items) => items,
+        Err(error) => {
+            let error = anyhow::Error::new(error).context("Could not read the Trash");
+            return (HashSet::new(), Some(error));
+        }
+    };
+    let total = items.len();
+    let mut deleted = HashSet::new();
+    let mut failure = None;
+    for item in items {
+        let path = item.path();
+        // The entry's own type: a link is deleted, never what it points to.
+        let result = item.file_type().and_then(|kind| {
+            if kind.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+        });
+        match result {
+            Ok(()) => {
+                deleted.insert(path);
+            }
+            Err(error) => {
+                failure.get_or_insert_with(|| {
+                    anyhow::Error::new(error)
+                        .context(format!("Could not delete {}", path.display()))
+                });
+            }
+        }
+    }
+    let failure =
+        failure.map(|error| error.context(format!("Deleted {} of {total} items", deleted.len())));
+    (deleted, failure)
+}
+
 /// Moves a trashed item back where it came from. Refuses if something else
 /// now has its name, rather than replacing it.
 pub(super) fn put_back(item: &Trashed) -> Result<()> {
@@ -1332,6 +1374,65 @@ mod tests {
         assert!(removed.is_empty());
         assert!(format!("{:#}", error.unwrap()).contains(&missing.display().to_string()));
         assert_eq!(fs::read_to_string(later).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn emptying_the_trash_spares_link_targets_and_continues_past_failures() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let outside = scratch.path.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("kept"), "kept").unwrap();
+        let trash = scratch.path.join("trash");
+        let stuck = trash.join("stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(stuck.join("file"), "").unwrap();
+        fs::create_dir_all(trash.join("folder/nested")).unwrap();
+        fs::write(trash.join(".hidden"), "").unwrap();
+        symlink(&outside, trash.join("link")).unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (deleted, error) = empty_trash(&trash);
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            deleted,
+            ["folder", ".hidden", "link"]
+                .map(|name| trash.join(name))
+                .into()
+        );
+        assert!(format!("{:#}", error.unwrap()).contains(&stuck.display().to_string()));
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
+
+        let (deleted, error) = empty_trash(&trash);
+        assert!(error.is_none());
+        assert_eq!(deleted, [stuck].into());
+    }
+
+    #[test]
+    fn emptying_the_trash_forgets_only_the_undo_of_deleted_items() {
+        use crate::undo::{Change, Step, UndoHistory};
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let trash = scratch.path.join("trash");
+        fs::create_dir(&trash).unwrap();
+        let in_trash = trash.join("deleted");
+        let taken_out = scratch.path.join("taken out");
+        fs::write(&in_trash, "").unwrap();
+        fs::write(&taken_out, "").unwrap();
+        let moved = Step::Moved {
+            from: trash.join("taken out"),
+            to: taken_out,
+        };
+        let mut history = UndoHistory::default();
+        history.record(Change::new(vec![moved.clone()]));
+        history.record(Change::trashed(vec![Trashed {
+            original: scratch.path.join("deleted"),
+            in_trash,
+        }]));
+        let (deleted, _) = empty_trash(&trash);
+        history.forget_deleted(&deleted);
+        assert!(history.take_undo().unwrap().steps().eq([&moved]));
+        assert!(history.take_undo().is_none());
     }
 
     #[test]

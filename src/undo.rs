@@ -4,7 +4,7 @@
 //! since taken a name a step needs, that step fails and the rest still run.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -198,8 +198,21 @@ pub(super) struct UndoHistory {
 
 impl UndoHistory {
     pub(super) fn forget_volume(&mut self, volume: &Path) {
+        self.forget(|step| step.touches(volume));
+    }
+
+    /// Drops the steps whose item is in `deleted`, or inside a folder there.
+    pub(super) fn forget_deleted(&mut self, deleted: &HashSet<PathBuf>) {
+        self.forget(|step| {
+            step.current_path()
+                .ancestors()
+                .any(|path| deleted.contains(path))
+        });
+    }
+
+    fn forget(&mut self, gone: impl Fn(&Step) -> bool) {
         let retain = |change: &mut Change| {
-            change.0.retain(|(step, _)| !step.touches(volume));
+            change.0.retain(|(step, _)| !gone(step));
             !change.0.is_empty()
         };
         self.undo.retain_mut(retain);

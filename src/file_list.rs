@@ -719,6 +719,10 @@ impl FileList {
             .clone()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(super) fn contains_paths(&self, paths: &HashSet<&Path>) -> bool {
         self.entries
             .iter()

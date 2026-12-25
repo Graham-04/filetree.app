@@ -92,6 +92,8 @@ pub(super) fn beep() {
 pub(super) enum Sound {
     /// The Dock's drag-to-Trash sound, for Move to Trash.
     Trash,
+    /// Finder's own, for Empty Trash.
+    EmptyTrash,
     /// The Dock's “poof”, for moves, copies and ZIP extractions.
     Move,
 }
@@ -100,6 +102,7 @@ impl Sound {
     fn file(self) -> &'static str {
         match self {
             Self::Trash => "dock/drag to trash.aif",
+            Self::EmptyTrash => "finder/empty trash.aif",
             Self::Move => "dock/poof item off dock.aif",
         }
     }
