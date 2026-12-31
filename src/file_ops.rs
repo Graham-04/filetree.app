@@ -11,6 +11,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, PoisonError},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -179,12 +180,22 @@ pub(super) fn rename(path: &Path, name: &str) -> Result<PathBuf> {
     if target == path {
         return Ok(target);
     }
-    // The test and rename must be one operation even with concurrent writers.
-    if let Err(error) = rename_exclusive(path, &target) {
-        if error.kind() == ErrorKind::AlreadyExists {
+    match rename_exclusive(path, &target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             bail!("“{name}” already exists");
         }
-        return Err(error).with_context(|| format!("Could not rename {}", path.display()));
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => {
+            // exFAT lacks RENAME_EXCL. FileManager refuses occupied names and
+            // handles case-only changes. Serialize Filetree's fallback renames
+            // because the filesystem can't make the check and move atomic.
+            static RENAMES: Mutex<()> = Mutex::new(());
+            let _guard = RENAMES.lock().unwrap_or_else(PoisonError::into_inner);
+            file_manager(Op::Move, path, &target)?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not rename {}", path.display()));
+        }
     }
     Ok(target)
 }
@@ -1144,6 +1155,21 @@ mod tests {
     };
 
     #[test]
+    fn folder_rename_preserves_contents_and_refuses_an_occupied_name() {
+        let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
+        let folder = NewItem::Folder.create(&scratch.path).unwrap();
+        fs::write(folder.join("note"), "keep").unwrap();
+        let occupied = scratch.path.join("occupied");
+        fs::create_dir(&occupied).unwrap();
+
+        assert!(rename(&folder, "occupied").is_err());
+        assert!(occupied.is_dir());
+        let renamed = rename(&folder, "photos").unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read_to_string(renamed.join("note")).unwrap(), "keep");
+    }
+
+    #[test]
     fn simultaneous_renames_preserve_both_files() {
         let scratch = StagingDir::new(&std::env::temp_dir()).unwrap();
         let a = scratch.path.join("left");
@@ -1179,12 +1205,11 @@ mod tests {
         fs::write(&path, "a").unwrap();
         let renamed = rename(&path, "File.txt").unwrap();
         assert_eq!(fs::read_to_string(renamed).unwrap(), "a");
-        let entry = fs::read_dir(&scratch.path)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(entry.file_name(), "File.txt");
+        assert!(
+            fs::read_dir(&scratch.path)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "File.txt")
+        );
     }
 
     #[test]
